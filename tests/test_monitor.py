@@ -797,6 +797,56 @@ class HeartbeatSnoozeTests(unittest.TestCase):
         self.send.assert_called_once()
         self.assertEqual({}, run.load_tracking()["heartbeat_snoozes"])
 
+    def test_active_snoozes_keep_rollback_compatible_deadlines_after_upgrade(self):
+        legacy_deadline = self.now + timedelta(hours=12)
+        custom_start = self.now - timedelta(hours=1)
+        custom_deadline = custom_start + timedelta(hours=48)
+        self.seed_incident(20, legacy_deadline)
+        tracking = run.load_tracking()
+        tracking["heartbeat_snoozes"]["b.example"] = {
+            "started_at": custom_start.isoformat(),
+            "deadline": custom_deadline.isoformat(),
+        }
+        run.save_tracking(tracking)
+        run.ALERTS.extend(
+            [self.alert("a.example", "legacy"), self.alert("b.example", "custom")]
+        )
+
+        self.assertEqual(
+            {"legacy", "custom"}, run.handle_heartbeat_alerts(self.websites, self.now)
+        )
+        self.send.assert_not_called()
+        tracking = run.load_tracking()
+        # The previous release parses the on-disk values directly with fromisoformat.
+        rollback_deadlines = {
+            site: datetime.fromisoformat(raw_deadline)
+            for site, raw_deadline in tracking["heartbeat_snoozes"].items()
+        }
+        self.assertEqual(
+            {"a.example": legacy_deadline, "b.example": custom_deadline},
+            rollback_deadlines,
+        )
+        self.assertEqual(
+            (custom_start, custom_deadline),
+            run.read_heartbeat_snoozes(tracking)["b.example"],
+        )
+
+    def test_rollback_renewal_ignores_start_for_previous_deadline(self):
+        self.assertEqual(0, run.snooze_heartbeat_site("a.example", self.websites, 48))
+        tracking = run.load_tracking()
+        # A rolled-back operator renews for 24 hours and only rewrites the deadline.
+        renewed_start = self.now + timedelta(hours=1)
+        renewed_deadline = renewed_start + timedelta(hours=24)
+        tracking["heartbeat_snoozes"]["a.example"] = renewed_deadline.isoformat()
+        run.save_tracking(tracking)
+
+        self.clock.now.return_value = renewed_start
+        run.handle_heartbeat_alerts(self.websites, self.now + timedelta(minutes=30))
+        self.assertEqual(
+            (renewed_start, renewed_deadline),
+            run.read_heartbeat_snoozes(run.load_tracking())["a.example"],
+        )
+
     def test_duration_that_overflows_expiry_leaves_state_intact(self):
         self.seed_incident(30, self.now)
         tracking = run.load_tracking()

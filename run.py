@@ -455,36 +455,61 @@ def read_heartbeat_snoozes(tracking):
         LOGGER.warning("Ignoring invalid heartbeat snooze state in tracking.json.")
         return {}
 
+    raw_starts = tracking.get("heartbeat_snooze_starts", {})
+    if not isinstance(raw_starts, dict):
+        raw_starts = {}
+
     snoozes = {}
     for site, raw_snooze in raw_snoozes.items():
         try:
             if isinstance(raw_snooze, dict):
+                # The first --hours release stored the window inside the deadline map.
                 started_at = datetime.fromisoformat(raw_snooze["started_at"])
                 deadline = datetime.fromisoformat(raw_snooze["deadline"])
+                if started_at.tzinfo is None:
+                    raise ValueError("A snooze start requires a time zone")
             else:
-                # Older records contain only the expiry and always lasted 24 hours.
                 deadline = datetime.fromisoformat(raw_snooze)
+                # Deadline-only records came from the original 24-hour command.
                 started_at = deadline - timedelta(hours=24)
-            if (
-                started_at.tzinfo is None
-                or deadline.tzinfo is None
-                or started_at >= deadline
-            ):
+            if deadline.tzinfo is None or started_at >= deadline:
                 raise ValueError("A snooze requires an ordered, timezone-aware window")
-            snoozes[site] = (
-                started_at.astimezone(timezone.utc),
-                deadline.astimezone(timezone.utc),
-            )
+            started_at = started_at.astimezone(timezone.utc)
+            deadline = deadline.astimezone(timezone.utc)
         except (KeyError, TypeError, ValueError, OverflowError):
             LOGGER.warning("Ignoring invalid heartbeat snooze for %s.", site)
+            continue
+
+        # A rolled-back monitor can renew the deadline without updating the start.
+        # Use the extra metadata only if it still belongs to this deadline.
+        raw_start = raw_starts.get(site)
+        if isinstance(raw_start, dict) and raw_start.get("deadline") == deadline.isoformat():
+            try:
+                recorded_start = datetime.fromisoformat(raw_start["started_at"])
+                if recorded_start.tzinfo is None or recorded_start >= deadline:
+                    raise ValueError("A snooze start must precede its deadline")
+                started_at = recorded_start.astimezone(timezone.utc)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                LOGGER.warning("Ignoring invalid heartbeat snooze start for %s.", site)
+        snoozes[site] = (started_at, deadline)
     return snoozes
 
 
 def store_heartbeat_snoozes(tracking, snoozes):
-    tracking["heartbeat_snoozes"] = {
-        site: {"started_at": started_at.isoformat(), "deadline": deadline.isoformat()}
-        for site, (started_at, deadline) in snoozes.items()
+    # Older monitors read the deadline map directly. Keep it in their format.
+    deadlines = {site: deadline.isoformat() for site, (_, deadline) in snoozes.items()}
+    starts = {
+        site: {"started_at": started_at.isoformat(), "deadline": deadlines[site]}
+        for site, (started_at, _) in snoozes.items()
     }
+    if (
+        deadlines == tracking.get("heartbeat_snoozes", {})
+        and starts == tracking.get("heartbeat_snooze_starts", {})
+    ):
+        return False
+    tracking["heartbeat_snoozes"] = deadlines
+    tracking["heartbeat_snooze_starts"] = starts
+    return True
 
 
 def snooze_heartbeat_site(site, websites, hours=DEFAULT_HEARTBEAT_SNOOZE_HOURS):
@@ -1238,9 +1263,7 @@ def handle_heartbeat_alerts(websites, check_started_at):
                     continue
             remaining_snoozes[site] = (started_at, deadline)
 
-        previous_snoozes = tracking.get("heartbeat_snoozes", {})
-        store_heartbeat_snoozes(tracking, remaining_snoozes)
-        if tracking["heartbeat_snoozes"] != previous_snoozes:
+        if store_heartbeat_snoozes(tracking, remaining_snoozes):
             save_tracking(tracking)
 
     suppressed_nonces = {

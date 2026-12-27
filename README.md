@@ -102,6 +102,8 @@ Use `--hours` with a positive whole number of hours. The command stores the snoo
 
 The snooze clears when all endpoints for the site pass a heartbeat check that started after the snooze began. An email the monitor already selected can still arrive while the snooze is active.
 
+The monitor keeps deadlines in the original `tracking.json` format so older releases can still honor active snoozes after a rollback. If you are upgrading from the first release with `--hours`, let the updated monitor complete a heartbeat pass before rolling back so it can convert existing records. The release before `--hours` still assumes a 24-hour duration when deciding whether a healthy check can clear a snooze.
+
 If the site is still failing at expiry, the next scheduled check attempts an immediate reminder. The shared incident start time still determines escalation, so time spent snoozed counts toward it. If Mailgun rejects the email or the monitor cannot confirm acceptance, the monitor retries on the next check while the site is still failing. If Mailgun accepted the email but its response was lost or the monitor could not save the acknowledgment, the retry may send a duplicate. The usual cadence resumes once acceptance has been saved.
 
 The cron account needs permission to create lock files and replace `tracking.json` in the monitor directory. If a heartbeat pass is still running, the next invocation skips the overlapping heartbeat checks and continues with disabled-site reminders and certificate checks.
