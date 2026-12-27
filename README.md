@@ -73,7 +73,8 @@ python run.py dns-scan
 Useful testing flags:
 
 - `--dry-run` runs checks without writing `tracking.json`, creating response artifacts, or sending Mailgun email.
-- `--force-email` sends an alert to `ALERTS_EMAIL` whenever current heartbeat failures exist, bypassing the normal email cadence and escalation routing.
+- `--force-email` sends an alert to `ALERTS_EMAIL` for current heartbeat failures outside an active snooze, bypassing the normal email cadence and escalation routing.
+- `--snooze SITE` pauses heartbeat emails for a configured site for 24 hours.
 - `--force-certificate-check` runs certificate checks even if they already ran today.
 - `--show-headers` includes response headers and body content in heartbeat alert emails.
 - `--take-screenshot` captures Selenium screenshots for failed checks when screenshots are enabled in `config.ini`.
@@ -82,9 +83,27 @@ Useful testing flags:
 ### Email escalation
 Heartbeat alert emails go to `ALERTS_EMAIL` first. If the same incident remains unresolved for `ESCALATION_AFTER_MINUTES`, future heartbeat alert emails go to `ESCALATION_EMAIL`.
 
+From 30 minutes onward, the monitor sends one reminder on the first eligible check in each 15-minute window. A late check can still send the current reminder. If multiple windows were missed, the monitor sends only the current reminder.
+
 `ESCALATION_AFTER_MINUTES` is optional in `config.ini` and defaults to `300` minutes.
 
 Manual test sends with `--force-email` always go to `ALERTS_EMAIL` so escalation recipients are not notified during testing.
+
+### Snoozing heartbeat alerts
+
+On the monitor server, run this with the same account and installation used by cron. Use the exact site key from `sites.json`.
+
+```bash
+python run.py --snooze example.com
+```
+
+The command stores a 24-hour deadline in `tracking.json` and prints its UTC expiry. Running it again starts a new 24-hour window. Heartbeat checks continue, and emails for other sites, certificate warnings, and disabled-site reminders continue on their existing schedules.
+
+The snooze clears when all endpoints for the site pass a heartbeat check that started after the snooze began. An email the monitor already selected can still arrive while the snooze is active.
+
+If the site is still failing at expiry, the next scheduled check attempts an immediate reminder. The shared incident start time still determines escalation, so time spent snoozed counts toward it. If Mailgun rejects the email or the monitor cannot confirm acceptance, the monitor retries on the next check while the site is still failing. If Mailgun accepted the email but its response was lost or the monitor could not save the acknowledgment, the retry may send a duplicate. The usual cadence resumes once acceptance has been saved.
+
+The cron account needs permission to create lock files and replace `tracking.json` in the monitor directory. If a heartbeat pass is still running, the next invocation skips the overlapping heartbeat checks and continues with disabled-site reminders and certificate checks.
 
 ### Disabled site reminders
 Sites with `"check": false` are intentionally skipped by heartbeat and certificate monitoring. If a site remains disabled for 6 hours, the script sends one consolidated reminder email to `ALERTS_EMAIL` identifying the disabled site or sites.

@@ -1,4 +1,8 @@
 config.ini
 sites.json
+tracking.json.lock
+heartbeat.lock
+certificate.lock
+.tracking-*
 /tmp
 *.code-workspace

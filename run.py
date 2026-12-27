@@ -4,6 +4,7 @@ import json
 import html
 import logging
 import configparser
+import errno
 import os
 import socket
 import ssl
@@ -12,8 +13,11 @@ import uuid
 import asyncio
 import sys
 import secrets
+import stat
+import tempfile
+from contextlib import contextmanager
 from math import ceil
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, "reconfigure"):
@@ -69,6 +73,8 @@ INHERITED_DNS_RECORD_TYPES = ("A", "AAAA", "MX", "TXT", "NS")
 # incident moves to ESCALATION_EMAIL after this many minutes unless config.ini
 # overrides the value.
 DEFAULT_ESCALATION_AFTER_MINUTES = 300
+HEARTBEAT_REMINDER_INTERVAL_MINUTES = 15
+HEARTBEAT_SNOOZE_DURATION = timedelta(hours=24)
 DRY_RUN = False
 FORCE_EMAIL = False
 FORCE_CERTIFICATE_CHECK = False
@@ -138,7 +144,12 @@ Sites are configured in sites.json. Domains with "check": true are checked.
     parser.add_argument(
         "--force-email",
         action="store_true",
-        help="Send alert email whenever current failures exist, ignoring normal cadence.",
+        help="Send heartbeat email for unsnoozed failures, ignoring normal cadence.",
+    )
+    parser.add_argument(
+        "--snooze",
+        metavar="SITE",
+        help="Snooze heartbeat alert emails for a configured site for 24 hours and exit.",
     )
     parser.add_argument(
         "--force-certificate-check",
@@ -151,7 +162,16 @@ Sites are configured in sites.json. Domains with "check": true are checked.
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Console log verbosity.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.snooze is not None and (
+        args.command != "monitor"
+        or args.dry_run
+        or args.force_email
+        or args.force_certificate_check
+        or args.manual
+    ):
+        parser.error("--snooze must be run on its own as a monitor action")
+    return args
 
 
 def get_manual_text():
@@ -168,6 +188,12 @@ Normal usage
   Intended cron usage is once per minute. Heartbeat checks run every execution.
   Certificate checks are gated by tracking.json and run once per UTC day.
 
+Snooze heartbeat emails
+  python run.py --snooze example.com
+      Snooze a site from sites.json for 24 hours. Checks continue, and the
+      snooze clears on recovery. If failures persist at expiry, the next
+      scheduled check sends an alert using the normal escalation recipient.
+
 Testing usage
   python run.py --dry-run
       Run checks without writing tracking.json, creating response artifacts, or
@@ -179,7 +205,7 @@ Testing usage
       does not notify the escalation recipient.
 
   python run.py --force-email
-      Send heartbeat alert email whenever failures exist, ignoring the normal
+      Send heartbeat alert email for unsnoozed failures, ignoring the normal
       5-minute delay and 15-minute reminder cadence. The forced email is sent
       to ALERTS_EMAIL even when the stored incident is already past the
       escalation threshold.
@@ -232,8 +258,9 @@ DNS baseline behavior
 Email behavior
   Heartbeat emails are suppressed for the first 5 minutes of an incident.
   From 5 through 29 minutes, emails send every run. From 30 minutes onward,
-  reminders send every 15 minutes. Alerts go to ALERTS_EMAIL until the
-  incident reaches ESCALATION_AFTER_MINUTES, then ESCALATION_EMAIL is used.
+  reminders send on the first eligible run in each 15-minute window.
+  Alerts go to ALERTS_EMAIL until the incident reaches ESCALATION_AFTER_MINUTES,
+  then ESCALATION_EMAIL is used.
 
 Certificate behavior
   HTTPS certificates alert when expiry is 10 days away or less, or when the
@@ -313,7 +340,36 @@ def format_incident_start_pretty(iso_ts: str) -> str:
     return dt_local.strftime("%b %d, %Y %I:%M %p %Z")  # "Jan 10, 2026 08:37 AM CST"
 
 
-def load_tracking():
+@contextmanager
+def tracking_lock(filename="tracking.json.lock", *, wait=True):
+    if DRY_RUN:
+        yield True
+        return
+
+    # Cron and the snooze command share the manifest. Lock a separate file so
+    # replacing tracking.json atomically does not change the lock's identity.
+    with open(os.path.join(scriptdir, filename), "a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                mode = msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK
+                msvcrt.locking(lock.fileno(), mode, 1)
+            else:
+                import fcntl
+
+                mode = fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(lock, mode)
+        except OSError as exc:
+            if wait or exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            yield False
+        else:
+            yield True
+        # Closing the file releases the OS lock, including on exceptions.
+
+
+def load_tracking(strict=False):
     # tracking.json is the durable state file for incident duration/counts and
     # once-per-day certificate check scheduling.
     path = os.path.join(scriptdir, "tracking.json")
@@ -332,8 +388,13 @@ def load_tracking():
 
     try:
         with open(path, "r") as f:
-            return json.load(f)
+            tracking = json.load(f)
+        if not isinstance(tracking, dict):
+            raise ValueError("tracking.json must contain a JSON object")
+        return tracking
     except Exception as e:
+        if strict:
+            raise
         # Returning an empty dict lets callers continue with .get() defaults,
         # but this should still be visible in cron output.
         print(f"Error loading tracking file: {e}")
@@ -348,11 +409,77 @@ def save_tracking(data: dict):
         return
 
     path = os.path.join(scriptdir, "tracking.json")
+    temp_path = None
     try:
-        with open(path, "w") as f:
+        # Readers see the previous or the new complete manifest even if a
+        # write fails midway. Use the same directory for the atomic replace.
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=scriptdir, prefix=".tracking-", delete=False
+        ) as f:
+            temp_path = f.name
             json.dump(data, f, indent=2)
+        if os.name != "nt" and os.path.exists(path):
+            os.chmod(temp_path, stat.S_IMODE(os.stat(path).st_mode))
+        os.replace(temp_path, path)
+        return True
     except Exception as e:
         LOGGER.error("Error writing tracking file: %s", e)
+        return False
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                LOGGER.warning("Could not remove temporary tracking file: %s", exc)
+
+
+def read_heartbeat_snoozes(tracking):
+    raw_snoozes = tracking.get("heartbeat_snoozes", {})
+    if not isinstance(raw_snoozes, dict):
+        LOGGER.warning("Ignoring invalid heartbeat snooze state in tracking.json.")
+        return {}
+
+    snoozes = {}
+    for site, raw_deadline in raw_snoozes.items():
+        try:
+            deadline = datetime.fromisoformat(raw_deadline)
+            if deadline.tzinfo is None:
+                raise ValueError("A snooze deadline requires a time zone")
+            snoozes[site] = deadline.astimezone(timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            LOGGER.warning("Ignoring invalid heartbeat snooze deadline for %s.", site)
+    return snoozes
+
+
+def snooze_heartbeat_site(site, websites):
+    site_config = websites["sites"].get(site)
+    if (
+        not site_config
+        or not site_config.get("check")
+        or not site_config.get("endpoints")
+    ):
+        LOGGER.error("Choose an enabled site with heartbeat endpoints from sites.json.")
+        return 1
+
+    try:
+        with tracking_lock():
+            tracking = load_tracking(strict=True)
+            snoozes = read_heartbeat_snoozes(tracking)
+            deadline = datetime.now(timezone.utc) + HEARTBEAT_SNOOZE_DURATION
+            snoozes[site] = deadline
+            tracking["heartbeat_snoozes"] = {
+                name: expires.isoformat() for name, expires in snoozes.items()
+            }
+            if not save_tracking(tracking):
+                return 1
+    except (OSError, ValueError) as exc:
+        LOGGER.error("Could not update heartbeat snooze: %s", exc)
+        return 1
+
+    print(f"Heartbeat emails for {site} snoozed until {deadline.isoformat()} (UTC).")
+    return 0
 
 
 def update_incident_tracking(alert_count: int):
@@ -371,6 +498,7 @@ def update_incident_tracking(alert_count: int):
             tracking["incident_active"] = True
             tracking["incident_start"] = now
             tracking["failures_total"] = alert_count
+            tracking.pop("heartbeat_last_reminder_window", None)
         else:
             # failures_total is cumulative across cron observations, not just
             # the number of currently failing checks in this run.
@@ -395,20 +523,14 @@ def update_incident_tracking(alert_count: int):
             print("✅ Incident CLEARED")
 
         # Reset uptime incident state while preserving unrelated monitor state.
-        tracking = {
-            "incident_active": False,
-            "incident_start": None,
-            "incident_last_seen": None,
-            "incident_duration": "0s",
-            "failures_total": 0,
-            "certificate_last_checked_date": tracking.get(
-                "certificate_last_checked_date"
-            ),
-            "certificate_last_alerted_date": tracking.get(
-                "certificate_last_alerted_date"
-            ),
-            "disabled_site_tracking": tracking.get("disabled_site_tracking", {}),
-        }
+        tracking.update(
+            incident_active=False,
+            incident_start=None,
+            incident_last_seen=None,
+            incident_duration="0s",
+            failures_total=0,
+        )
+        tracking.pop("heartbeat_last_reminder_window", None)
         save_tracking(tracking)
         return tracking
 
@@ -1041,12 +1163,134 @@ def get_disabled_site_email_markup(disabled_sites):
     return html_body
 
 
-def should_send_alert_email(duration_minutes, force_email=False):
-    # Normal cadence suppresses very short incidents and reduces reminder noise.
-    # The force flag is for deliberate manual testing.
-    return force_email or 5 <= duration_minutes < 30 or (
-        duration_minutes >= 30 and duration_minutes % 15 == 0
+def should_send_alert_email(
+    duration_minutes, force_email=False, *, last_reminder_window=None
+):
+    if force_email or 5 <= duration_minutes < 30:
+        return True
+    # A slow pass can miss the first minute of a reminder window. Send on the
+    # first eligible pass in that window and avoid replaying older reminders.
+    current_window = duration_minutes // HEARTBEAT_REMINDER_INTERVAL_MINUTES
+    return duration_minutes >= 30 and (
+        not isinstance(last_reminder_window, int) or current_window > last_reminder_window
     )
+
+
+def handle_heartbeat_alerts(websites, check_started_at):
+    failed_sites = {alert["alert"]["site"] for alert in ALERTS}
+    snoozed_sites = set()
+    expired_snoozes = {}
+    with tracking_lock():
+        # Raw failures drive the shared incident even when every site is snoozed.
+        tracking = update_incident_tracking(len(ALERTS))
+        now = datetime.now(timezone.utc)
+        remaining_snoozes = {}
+        for site, deadline in read_heartbeat_snoozes(tracking).items():
+            if site in failed_sites:
+                if deadline <= now:
+                    expired_snoozes[site] = deadline
+                else:
+                    snoozed_sites.add(site)
+            else:
+                site_config = websites["sites"].get(site, {})
+                checked = site_config.get("check") and site_config.get("endpoints")
+                # For a multi-endpoint site, every check must have begun
+                # after the snooze was entered before its result can clear it.
+                checked_after_snooze = (
+                    checked and check_started_at + HEARTBEAT_SNOOZE_DURATION > deadline
+                )
+                if checked_after_snooze or (not checked and deadline <= now):
+                    continue
+            remaining_snoozes[site] = deadline.isoformat()
+
+        if remaining_snoozes != tracking.get("heartbeat_snoozes", {}):
+            tracking["heartbeat_snoozes"] = remaining_snoozes
+            save_tracking(tracking)
+
+    suppressed_nonces = {
+        alert["alert"]["nonce"]
+        for alert in ALERTS
+        if alert["alert"]["site"] in snoozed_sites
+    }
+    if not ALERTS:
+        return suppressed_nonces
+
+    LOGGER.info("Detected %s heartbeat failure(s).", len(ALERTS))
+    duration_str = tracking["incident_duration"]
+    duration_minutes = int(duration_str.split("m")[0])
+    on_cadence = should_send_alert_email(
+        duration_minutes,
+        FORCE_EMAIL,
+        last_reminder_window=tracking.get("heartbeat_last_reminder_window"),
+    )
+    email_alerts = [
+        alert
+        for alert in ALERTS
+        if alert["alert"]["site"] not in snoozed_sites
+        and (on_cadence or alert["alert"]["site"] in expired_snoozes)
+    ]
+    if not email_alerts:
+        LOGGER.info("Skipping heartbeat email. Incident active for %s.", duration_str)
+        return suppressed_nonces
+
+    to_email, _ = get_alert_recipient(
+        PARSER, duration_minutes, force_email=FORCE_EMAIL
+    )
+    # Off-cadence expiry emails include only the sites due for that immediate
+    # reminder. Apply the same selection to response bodies and screenshots.
+    email_nonces = {alert["alert"]["nonce"] for alert in email_alerts}
+    html_body = get_email_markup(email_alerts)
+    try:
+        response = send_urgent_email(
+            html_body,
+            len(email_alerts),
+            duration_str,
+            tracking["incident_start"],
+            to_email,
+            incident_observations=tracking["failures_total"],
+            excluded_attachment_nonces={
+                alert["alert"]["nonce"] for alert in ALERTS
+            } - email_nonces,
+        )
+    except requests.exceptions.RequestException as exc:
+        # Leave expiry reminders pending and let the other monitor checks run.
+        LOGGER.error("Could not send heartbeat email: %s", exc)
+        return suppressed_nonces
+    # Record reminder delivery only after Mailgun accepts a scheduled email.
+    # A forced test leaves the regular, possibly escalated, notification due.
+    reminder_due = on_cadence and duration_minutes >= 30
+    if (
+        (expired_snoozes or reminder_due)
+        and not FORCE_EMAIL
+        and response is not None
+        and 200 <= response.status_code < 300
+    ):
+        with tracking_lock():
+            # An operator may renew a snooze while Mailgun is responding.
+            # Reload state and acknowledge only the deadlines this email sent.
+            latest = load_tracking()
+            snoozes = read_heartbeat_snoozes(latest)
+            acknowledged = {
+                site
+                for site, deadline in expired_snoozes.items()
+                if snoozes.get(site) == deadline
+            }
+            if acknowledged:
+                latest["heartbeat_snoozes"] = {
+                    site: deadline.isoformat()
+                    for site, deadline in snoozes.items()
+                    if site not in acknowledged
+                }
+            if reminder_due:
+                latest["heartbeat_last_reminder_window"] = (
+                    duration_minutes // HEARTBEAT_REMINDER_INTERVAL_MINUTES
+                )
+            if (acknowledged or reminder_due) and not save_tracking(latest):
+                LOGGER.warning(
+                    "Heartbeat reminder may repeat because its delivery could not be saved."
+                )
+
+    return suppressed_nonces
 
 
 def get_certificate_expiry(domain, port=443, timeout=5):
@@ -1199,7 +1443,7 @@ def save_html_to_file(nonce: str, html: str) -> str:
         return None
 
 
-def get_email_markup():
+def get_email_markup(alerts=None):
     # Build the heartbeat-specific HTML fragment injected into the shared email
     # template. ALERTS may contain multiple endpoint failures for multiple sites.
     print("get_email_markup started")
@@ -1208,7 +1452,9 @@ def get_email_markup():
 
     # Step 1: Group the alerts by "site"
     grouped_alerts = {}
-    for alert in ALERTS:
+    if alerts is None:
+        alerts = ALERTS
+    for alert in alerts:
         site = alert["alert"]["site"]
         if site not in grouped_alerts:
             grouped_alerts[site] = []
@@ -1308,6 +1554,7 @@ def send_urgent_email(
     to_address=str,
     subject="URGENT NOTIFICATION - PythonMonitorScript",
     incident_observations=None,
+    excluded_attachment_nonces=(),
 ):
     # Render the shared HTML template and post it to Mailgun. This function is
     # used for both heartbeat alerts and certificate alerts.
@@ -1330,7 +1577,11 @@ def send_urgent_email(
     for nonce, filename in SCREENSHOTS:
         # Attach each generated file once. PNG files are inline images; saved
         # response bodies are normal text attachments.
-        if not filename or filename in added_filenames:
+        if (
+            nonce in excluded_attachment_nonces
+            or not filename
+            or filename in added_filenames
+        ):
             continue
         added_filenames.add(filename)
 
@@ -1365,6 +1616,7 @@ def send_urgent_email(
             "subject": subject,
             "html": html_template,
         },
+        timeout=20,
     )
     if email_post.status_code >= 400:
         LOGGER.error("Mailgun returned %s: %s", email_post.status_code, email_post.text)
@@ -1480,6 +1732,121 @@ def get_pretty_time(then, now=datetime.now(), interval="default"):
     }[interval]
 
 
+def monitor_websites(websites):
+    global BROWSER
+
+    # Serialize heartbeat passes so an older observation cannot overtake a
+    # newer one, and two runs cannot both send the same expiry reminder.
+    # The snooze command only needs the short-lived tracking.json lock.
+    suppressed_nonces = set()
+    with tracking_lock("heartbeat.lock", wait=False) as heartbeat_acquired:
+        if not heartbeat_acquired:
+            LOGGER.info("Skipping heartbeat checks because a heartbeat pass is already running.")
+        else:
+            # Launch browser if screenshot capture is enabled
+            if SCREENSHOTS_ENABLED and not DRY_RUN:
+                # Selenium is initialized only when screenshot capture is enabled,
+                # because launching Chrome is relatively expensive and unnecessary for
+                # normal checks.
+                options = webdriver.ChromeOptions()
+                if not PARSER.getboolean("DEFAULT", "DEBUG"):
+                    options.add_argument("--headless")
+                options.add_argument(
+                    "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                )
+                BROWSER = webdriver.Chrome(options=options)
+
+            check_started_at = datetime.now(timezone.utc)
+            do_heartbeat_check(websites)
+            suppressed_nonces = handle_heartbeat_alerts(websites, check_started_at)
+
+    with tracking_lock():
+        _, disabled_site_reminders = update_disabled_site_tracking(websites)
+    if disabled_site_reminders:
+        # Send one email for all sites that are currently due. The shared email
+        # template expects one incident start/duration, so use the oldest start
+        # and longest duration as the summary values while the body lists each
+        # affected site with its own duration.
+        oldest_disabled_site = min(
+            disabled_site_reminders, key=lambda item: item["first_seen_disabled"]
+        )
+        longest_disabled_minutes = max(
+            item["disabled_minutes"] for item in disabled_site_reminders
+        )
+        print(
+            f"📧 Sending disabled monitoring reminder for {len(disabled_site_reminders)} site(s)..."
+        )
+        send_urgent_email(
+            get_disabled_site_email_markup(disabled_site_reminders),
+            len(disabled_site_reminders),
+            format_duration_minutes(longest_disabled_minutes),
+            oldest_disabled_site["first_seen_disabled"],
+            PARSER.get("DEFAULT", "ALERTS_EMAIL"),
+            subject="MONITORING DISABLED REMINDER - PythonMonitorScript",
+            excluded_attachment_nonces=suppressed_nonces,
+        )
+
+    # A heartbeat overlap can reach this phase while another run is checking
+    # certificates. Keep the daily gate and its update in the same pass.
+    certificate_alerts = []
+    with tracking_lock("certificate.lock", wait=False) as certificate_acquired:
+        if certificate_acquired:
+            with tracking_lock():
+                tracking_info = load_tracking()
+            today = utc_today_str()
+            if FORCE_CERTIFICATE_CHECK or should_run_certificate_check(tracking_info, today):
+                if FORCE_CERTIFICATE_CHECK:
+                    LOGGER.info("Forcing certificate checks despite daily gate")
+                # Certificate checks are lower frequency than heartbeat checks. The
+                # tracking file prevents running them more than once per UTC day.
+                certificate_alerts = do_certificate_checks(websites)
+                with tracking_lock():
+                    update_certificate_tracking(today, alerted=bool(certificate_alerts))
+            else:
+                print(f"⏳ Skipping certificate checks — already checked on {today}")
+        elif FORCE_CERTIFICATE_CHECK:
+            LOGGER.error("A certificate check is already running.")
+
+    if certificate_alerts:
+        print(
+            f"📧 Sending certificate alert email for {len(certificate_alerts)} issue(s)..."
+        )
+        send_urgent_email(
+            get_certificate_email_markup(certificate_alerts),
+            len(certificate_alerts),
+            "0m 0s",
+            now_iso(),
+            PARSER.get("DEFAULT", "ALERTS_EMAIL"),
+            subject="CERTIFICATE EXPIRY WARNING - PythonMonitorScript",
+            excluded_attachment_nonces=suppressed_nonces,
+        )
+
+    # Cleanup browser session
+    # Always close Chrome if it was opened for screenshots.
+    if SCREENSHOTS_ENABLED and BROWSER is not None:
+        BROWSER.quit()
+
+    # Delete all temporary screenshot and HTML files
+    # These files are per-run diagnostic artifacts and should not accumulate.
+    if SCREENSHOTS_ENABLED and not DRY_RUN and SCREENSHOTS:
+        deleted = set()
+        for _, filename in SCREENSHOTS:
+            if filename and filename not in deleted:
+                deleted.add(filename)
+                try:
+                    os.remove(filename)
+                    print(f"🧹 Deleted: {filename}")
+                except FileNotFoundError:
+                    print(f"⚠️ File not found (already deleted?): {filename}")
+                except Exception as e:
+                    print(f"❌ Error deleting {filename}: {e}")
+
+    return int(
+        (FORCE_EMAIL and not heartbeat_acquired)
+        or (FORCE_CERTIFICATE_CHECK and not certificate_acquired)
+    )
+
+
 if __name__ == "__main__":
     # Runtime entrypoint for cron/manual execution. Importing run.py for tests
     # should not execute this block.
@@ -1509,6 +1876,14 @@ if __name__ == "__main__":
             sys.exit(run_dns_scan_command(websites))
         sys.exit(run_dns_baseline_command(websites))
 
+    if args.snooze is not None:
+        try:
+            websites = get_website_dictionary()
+        except (OSError, ValueError) as exc:
+            LOGGER.error("Could not load sites.json: %s", exc)
+            sys.exit(1)
+        sys.exit(snooze_heartbeat_site(args.snooze, websites))
+
     LOGGER.info("Reading data from config.ini")
     PARSER.read("config.ini")
     SCREENSHOTS_ENABLED = PARSER.getboolean("DEFAULT", "SCREENSHOTS_ENABLED")
@@ -1521,149 +1896,4 @@ if __name__ == "__main__":
         sys.exit(1)
 
     websites = get_website_dictionary()
-
-    # Launch browser if screenshot capture is enabled
-    if SCREENSHOTS_ENABLED and not DRY_RUN:
-        # Selenium is initialized only when screenshot capture is enabled,
-        # because launching Chrome is relatively expensive and unnecessary for
-        # normal checks.
-        options = webdriver.ChromeOptions()
-        if not PARSER.getboolean("DEFAULT", "DEBUG"):
-            options.add_argument("--headless")
-        options.add_argument(
-            "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        )
-        BROWSER = webdriver.Chrome(options=options)
-
-    # Run endpoint checks
-    # Heartbeat checks run every script execution. With the usual cron setup,
-    # that means every minute.
-    do_heartbeat_check(websites)
-
-    # === POST-CHECK HANDLING ===
-    if ALERTS:
-        # Current-run failures update or start the active incident.
-        print(f"🔥 ALERTS detected: {len(ALERTS)} issue(s) found")
-        tracking_info = update_incident_tracking(len(ALERTS))
-        duration_str = tracking_info["incident_duration"]
-        duration_minutes = int(duration_str.split("m")[0])
-        # Recipient selection is separate from email cadence. The cadence
-        # decides whether this run should send anything; recipient selection
-        # decides whether that send is still a normal alert or has become an
-        # escalation. FORCE_EMAIL keeps recipient selection on ALERTS_EMAIL so
-        # manual test sends do not notify the escalation contact.
-        to_email, escalation_after_minutes = get_alert_recipient(
-            PARSER, duration_minutes, force_email=FORCE_EMAIL
-        )
-
-        if duration_minutes >= escalation_after_minutes and not FORCE_EMAIL:
-            # For normal cron runs, a long-running incident has exceeded the
-            # configured unresolved threshold, so future reminder emails route
-            # to ESCALATION_EMAIL until the incident clears.
-            print(
-                f"🚨 Escalation threshold reached ({escalation_after_minutes}+ minutes). Switching to escalation email."
-            )
-        elif duration_minutes >= escalation_after_minutes and FORCE_EMAIL:
-            # The incident may already be old in tracking.json, but this run is
-            # explicitly a manual force-send. Keep it on ALERTS_EMAIL and make
-            # that visible in console output.
-            print(
-                "📧 Force email enabled. Sending test alert to ALERTS_EMAIL instead of escalation recipient."
-            )
-
-        # Email schedule rules: suppress emails for the first few minutes to
-        # avoid noisy one-off failures. After 30 minutes, send reminders every
-        # 15 minutes. --force-email intentionally bypasses this for testing.
-        should_email = should_send_alert_email(duration_minutes, FORCE_EMAIL)
-
-        if should_email:
-            print(f"📧 Sending alert email to {to_email}...")
-            send_urgent_email(
-                get_email_markup(),
-                len(ALERTS),
-                duration_str,
-                tracking_info["incident_start"],
-                to_email,
-                incident_observations=tracking_info["failures_total"],
-            )
-        else:
-            print(f"⏳ Skipping email — incident active for {duration_str}")
-
-    else:
-        # No alerts → incident resolved
-        # This resets heartbeat incident state but does not send a recovery
-        # email in the current implementation.
-        tracking_info = update_incident_tracking(0)
-        if tracking_info["incident_active"] is False:
-            print("✅ Incident has been resolved. Tracking reset.")
-        else:
-            print("⚠️ ALERTS cleared, but tracking still active. This shouldn't happen.")
-
-    tracking_info, disabled_site_reminders = update_disabled_site_tracking(websites)
-    if disabled_site_reminders:
-        # Send one email for all sites that are currently due. The shared email
-        # template expects one incident start/duration, so use the oldest start
-        # and longest duration as the summary values while the body lists each
-        # affected site with its own duration.
-        oldest_disabled_site = min(
-            disabled_site_reminders, key=lambda item: item["first_seen_disabled"]
-        )
-        longest_disabled_minutes = max(
-            item["disabled_minutes"] for item in disabled_site_reminders
-        )
-        print(
-            f"📧 Sending disabled monitoring reminder for {len(disabled_site_reminders)} site(s)..."
-        )
-        send_urgent_email(
-            get_disabled_site_email_markup(disabled_site_reminders),
-            len(disabled_site_reminders),
-            format_duration_minutes(longest_disabled_minutes),
-            oldest_disabled_site["first_seen_disabled"],
-            PARSER.get("DEFAULT", "ALERTS_EMAIL"),
-            subject="MONITORING DISABLED REMINDER - PythonMonitorScript",
-        )
-
-    tracking_info = load_tracking()
-    today = utc_today_str()
-    if FORCE_CERTIFICATE_CHECK or should_run_certificate_check(tracking_info, today):
-        if FORCE_CERTIFICATE_CHECK:
-            LOGGER.info("Forcing certificate checks despite daily gate")
-        # Certificate checks are lower frequency than heartbeat checks. The
-        # tracking file prevents running them more than once per UTC day.
-        certificate_alerts = do_certificate_checks(websites)
-        update_certificate_tracking(today, alerted=bool(certificate_alerts))
-
-        if certificate_alerts:
-            print(
-                f"📧 Sending certificate alert email for {len(certificate_alerts)} issue(s)..."
-            )
-            send_urgent_email(
-                get_certificate_email_markup(certificate_alerts),
-                len(certificate_alerts),
-                "0m 0s",
-                now_iso(),
-                PARSER.get("DEFAULT", "ALERTS_EMAIL"),
-                subject="CERTIFICATE EXPIRY WARNING - PythonMonitorScript",
-            )
-    else:
-        print(f"⏳ Skipping certificate checks — already checked on {today}")
-
-    # Cleanup browser session
-    # Always close Chrome if it was opened for screenshots.
-    if SCREENSHOTS_ENABLED and BROWSER is not None:
-        BROWSER.quit()
-
-    # Delete all temporary screenshot and HTML files
-    # These files are per-run diagnostic artifacts and should not accumulate.
-    if SCREENSHOTS_ENABLED and not DRY_RUN and SCREENSHOTS:
-        deleted = set()
-        for _, filename in SCREENSHOTS:
-            if filename and filename not in deleted:
-                deleted.add(filename)
-                try:
-                    os.remove(filename)
-                    print(f"🧹 Deleted: {filename}")
-                except FileNotFoundError:
-                    print(f"⚠️ File not found (already deleted?): {filename}")
-                except Exception as e:
-                    print(f"❌ Error deleting {filename}: {e}")
+    sys.exit(monitor_websites(websites))

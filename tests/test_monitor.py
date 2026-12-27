@@ -1,14 +1,20 @@
 import copy
 import configparser
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 
 def install_import_stubs():
     if "requests" not in sys.modules:
-        sys.modules["requests"] = ModuleType("requests")
+        requests = ModuleType("requests")
+        requests.exceptions = SimpleNamespace(
+            RequestException=type("RequestException", (OSError,), {})
+        )
+        sys.modules["requests"] = requests
 
     if "aiohttp" not in sys.modules:
         aiohttp = ModuleType("aiohttp")
@@ -712,6 +718,305 @@ class DisabledSiteTrackingTests(unittest.TestCase):
         run.save_tracking = lambda data: saved_state.update(copy.deepcopy(data))
 
 
+class HeartbeatSnoozeTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 26, 12, tzinfo=timezone.utc)
+        self.websites = {
+            "sites": {
+                site: {"check": True, "endpoints": {"/": {}, "/status": {}}}
+                for site in ("a.example", "b.example")
+            }
+        }
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(run, "scriptdir", directory))
+        self.clock = self.enterContext(patch.object(run, "datetime", wraps=datetime))
+        self.clock.now.return_value = self.now
+        parser = configparser.ConfigParser()
+        parser["DEFAULT"] = {
+            "ALERTS_EMAIL": "alerts@example.com",
+            "ESCALATION_EMAIL": "escalation@example.com",
+        }
+        self.enterContext(patch.object(run, "PARSER", parser))
+        self.enterContext(patch.object(run, "ALERTS", []))
+        self.render = self.enterContext(patch.object(run, "get_email_markup"))
+        self.send = self.enterContext(patch.object(run, "send_urgent_email"))
+        self.send.return_value = SimpleNamespace(status_code=200)
+
+    def alert(self, site, nonce, endpoint="/"):
+        return {"alert": {"site": site, "nonce": nonce, "endpoint": endpoint}}
+
+    def seed_incident(self, minutes, deadline, last_reminder_window=None):
+        run.save_tracking(
+            {
+                "incident_active": True,
+                "incident_start": (self.now - timedelta(minutes=minutes)).isoformat(),
+                "failures_total": 10,
+                "heartbeat_snoozes": (
+                    {"a.example": deadline.isoformat()} if deadline else {}
+                ),
+                "heartbeat_last_reminder_window": last_reminder_window,
+                "certificate_last_checked_date": "2026-12-26",
+            }
+        )
+
+    def test_command_records_exactly_24_hours_and_preserves_other_state(self):
+        self.seed_incident(30, self.now)
+        args = run.parse_args(["--snooze", "a.example"])
+        self.assertEqual(0, run.snooze_heartbeat_site(args.snooze, self.websites))
+        tracking = run.load_tracking()
+        self.assertEqual(
+            (self.now + timedelta(hours=24)).isoformat(),
+            tracking["heartbeat_snoozes"]["a.example"],
+        )
+        self.assertEqual("2026-12-26", tracking["certificate_last_checked_date"])
+        self.assertEqual(10, tracking["failures_total"])
+
+    def test_command_rejects_unknown_site_and_a_disabled_site(self):
+        self.websites["sites"]["b.example"]["check"] = False
+        for site in ("missing.example", "b.example"):
+            with self.subTest(site=site), self.assertLogs(run.LOGGER, "ERROR"):
+                self.assertEqual(1, run.snooze_heartbeat_site(site, self.websites))
+        self.assertNotIn("heartbeat_snoozes", run.load_tracking())
+
+    def test_snoozed_failures_still_count_but_are_excluded_from_email(self):
+        self.seed_incident(10, self.now + timedelta(hours=1))
+        other = self.alert("b.example", "other")
+        run.ALERTS.extend(
+            [
+                self.alert("a.example", "first"),
+                self.alert("a.example", "second", "/status"),
+                other,
+            ]
+        )
+        self.assertEqual(
+            {"first", "second"}, run.handle_heartbeat_alerts(self.websites, self.now)
+        )
+        self.render.assert_called_once_with([other])
+        self.assertEqual(1, self.send.call_args.args[1])
+        self.assertEqual(
+            {"first", "second"}, self.send.call_args.kwargs["excluded_attachment_nonces"]
+        )
+        self.assertEqual(13, run.load_tracking()["failures_total"])
+
+    def test_force_email_respects_active_snooze(self):
+        self.seed_incident(10, self.now + timedelta(hours=1))
+        run.ALERTS.append(self.alert("a.example", "first"))
+        with patch.object(run, "FORCE_EMAIL", True):
+            run.handle_heartbeat_alerts(self.websites, self.now)
+        self.send.assert_not_called()
+        self.assertTrue(run.load_tracking()["incident_active"])
+
+    def test_recovery_clears_snooze_even_when_another_site_is_failing(self):
+        self.seed_incident(10, self.now + timedelta(hours=1))
+        other = self.alert("b.example", "other")
+        run.ALERTS.append(other)
+        run.handle_heartbeat_alerts(self.websites, self.now)
+        self.assertEqual({}, run.load_tracking()["heartbeat_snoozes"])
+        recurring = self.alert("a.example", "recurring")
+        run.ALERTS.append(recurring)
+        run.handle_heartbeat_alerts(self.websites, self.now)
+        self.render.assert_called_with([other, recurring])
+
+    def test_pass_started_before_snooze_cannot_clear_it(self):
+        check_started_at = self.now - timedelta(seconds=1)
+        self.assertEqual(0, run.snooze_heartbeat_site("a.example", self.websites))
+        run.handle_heartbeat_alerts(self.websites, check_started_at)
+        self.assertIn("a.example", run.load_tracking()["heartbeat_snoozes"])
+
+        later_check = self.now + timedelta(seconds=1)
+        run.handle_heartbeat_alerts(self.websites, later_check)
+        self.assertEqual({}, run.load_tracking()["heartbeat_snoozes"])
+
+    def test_invalid_snooze_deadline_does_not_block_other_alerts(self):
+        self.seed_incident(10, self.now + timedelta(hours=1))
+        state = run.load_tracking()
+        state["heartbeat_snoozes"]["b.example"] = "invalid"
+        run.save_tracking(state)
+        other = self.alert("b.example", "other")
+        run.ALERTS.extend([self.alert("a.example", "snoozed"), other])
+
+        with self.assertLogs(run.LOGGER, "WARNING") as logs:
+            run.handle_heartbeat_alerts(self.websites, self.now)
+        self.assertIn("b.example", logs.output[0])
+        self.render.assert_called_once_with([other])
+        self.assertEqual(
+            {"a.example": state["heartbeat_snoozes"]["a.example"]},
+            run.load_tracking()["heartbeat_snoozes"],
+        )
+
+    def test_invalid_snooze_map_is_repaired_by_monitor_or_command(self):
+        for use_command in (False, True):
+            with self.subTest(use_command=use_command):
+                run.save_tracking({"heartbeat_snoozes": None})
+                with self.assertLogs(run.LOGGER, "WARNING"):
+                    if use_command:
+                        self.assertEqual(
+                            0, run.snooze_heartbeat_site("a.example", self.websites)
+                        )
+                    else:
+                        run.handle_heartbeat_alerts(self.websites, self.now)
+                expected = (
+                    {"a.example": (self.now + timedelta(hours=24)).isoformat()}
+                    if use_command else {}
+                )
+                self.assertEqual(expected, run.load_tracking()["heartbeat_snoozes"])
+
+    def test_expiry_sends_once_off_cadence_using_shared_escalation_age(self):
+        self.seed_incident(1441, self.now, last_reminder_window=96)
+        expired = self.alert("a.example", "expired")
+        run.ALERTS.extend([expired, self.alert("b.example", "other")])
+        run.handle_heartbeat_alerts(self.websites, self.now)
+        self.render.assert_called_once_with([expired])
+        self.assertEqual("escalation@example.com", self.send.call_args.args[4])
+        self.assertEqual({}, run.load_tracking()["heartbeat_snoozes"])
+        run.handle_heartbeat_alerts(self.websites, self.now)
+        self.send.assert_called_once()
+
+    def test_failed_expiry_send_retries_on_next_check(self):
+        self.seed_incident(1441, self.now)
+        run.ALERTS.append(self.alert("a.example", "expired"))
+        self.send.return_value = SimpleNamespace(status_code=503)
+        run.handle_heartbeat_alerts(self.websites, self.now)
+        self.assertIn("a.example", run.load_tracking()["heartbeat_snoozes"])
+        self.send.return_value = SimpleNamespace(status_code=200)
+        run.handle_heartbeat_alerts(self.websites, self.now)
+        self.assertEqual(2, self.send.call_count)
+        self.assertEqual({}, run.load_tracking()["heartbeat_snoozes"])
+
+    def test_transport_failure_keeps_expiry_pending(self):
+        self.seed_incident(1441, self.now)
+        run.ALERTS.append(self.alert("a.example", "expired"))
+        self.send.side_effect = run.requests.exceptions.RequestException("timed out")
+        with self.assertLogs(run.LOGGER, "ERROR"):
+            run.handle_heartbeat_alerts(self.websites, self.now)
+        self.assertIn("a.example", run.load_tracking()["heartbeat_snoozes"])
+
+        self.send.side_effect = None
+        run.handle_heartbeat_alerts(self.websites, self.now)
+        self.assertEqual(2, self.send.call_count)
+        self.assertEqual({}, run.load_tracking()["heartbeat_snoozes"])
+
+    def test_successful_send_retries_if_acknowledgment_could_not_be_saved(self):
+        self.seed_incident(1441, self.now, last_reminder_window=96)
+        run.ALERTS.append(self.alert("a.example", "expired"))
+        save = run.save_tracking
+
+        def fail_acknowledgment(data):
+            return save(data) if data["heartbeat_snoozes"] else False
+
+        with patch.object(run, "save_tracking", side_effect=fail_acknowledgment):
+            with self.assertLogs(run.LOGGER, "WARNING"):
+                run.handle_heartbeat_alerts(self.websites, self.now)
+
+        self.assertIn("a.example", run.load_tracking()["heartbeat_snoozes"])
+        run.handle_heartbeat_alerts(self.websites, self.now)
+        self.assertEqual(2, self.send.call_count)
+        self.assertEqual({}, run.load_tracking()["heartbeat_snoozes"])
+
+    def test_expiry_send_does_not_block_or_clear_a_renewal(self):
+        self.seed_incident(1441, self.now)
+        run.ALERTS.append(self.alert("a.example", "expired"))
+
+        def renew_while_sending(*args, **kwargs):
+            self.assertEqual(0, run.snooze_heartbeat_site("a.example", self.websites))
+            return SimpleNamespace(status_code=200)
+
+        self.send.side_effect = renew_while_sending
+        run.handle_heartbeat_alerts(self.websites, self.now)
+        self.assertEqual(
+            (self.now + timedelta(hours=24)).isoformat(),
+            run.load_tracking()["heartbeat_snoozes"]["a.example"],
+        )
+
+    def test_slow_passes_catch_up_once_per_reminder_window_and_escalate(self):
+        self.seed_incident(0, None)
+        run.ALERTS.append(self.alert("a.example", "failing"))
+        # The slow-pass pattern from the review never lands on a 15-minute
+        # boundary, including the first window after escalation.
+        for minute in range(29, 306, 3):
+            checked_at = self.now + timedelta(minutes=minute)
+            self.clock.now.return_value = checked_at
+            run.handle_heartbeat_alerts(self.websites, checked_at)
+
+        calls = self.send.call_args_list
+        self.assertEqual(
+            [29, *range(32, 303, 15)],
+            [int(call.args[2].split("m")[0]) for call in calls],
+        )
+        self.assertEqual("alerts@example.com", calls[-2].args[4])
+        self.assertEqual("escalation@example.com", calls[-1].args[4])
+        self.assertEqual(20, run.load_tracking()["heartbeat_last_reminder_window"])
+
+    def test_rejected_regular_reminder_stays_due_in_the_same_window(self):
+        self.seed_incident(46, None, last_reminder_window=2)
+        run.ALERTS.append(self.alert("a.example", "failing"))
+        self.send.side_effect = [
+            SimpleNamespace(status_code=503),
+            SimpleNamespace(status_code=200),
+        ]
+        for minutes in range(3):
+            checked_at = self.now + timedelta(minutes=minutes)
+            self.clock.now.return_value = checked_at
+            run.handle_heartbeat_alerts(self.websites, checked_at)
+        self.assertEqual(2, self.send.call_count)
+        self.assertEqual(3, run.load_tracking()["heartbeat_last_reminder_window"])
+
+    def test_recovery_forgets_the_previous_incident_reminder_window(self):
+        self.seed_incident(301, None, last_reminder_window=20)
+        run.handle_heartbeat_alerts(self.websites, self.now)
+        self.assertNotIn("heartbeat_last_reminder_window", run.load_tracking())
+
+
+class MonitorOverlapTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(run, "scriptdir", directory))
+        self.enterContext(patch.object(run, "SCREENSHOTS_ENABLED", False, create=True))
+        parser = configparser.ConfigParser()
+        parser["DEFAULT"]["ALERTS_EMAIL"] = "alerts@example.com"
+        self.enterContext(patch.object(run, "PARSER", parser))
+        self.heartbeat = self.enterContext(patch.object(run, "do_heartbeat_check"))
+        self.certificates = self.enterContext(
+            patch.object(run, "do_certificate_checks", return_value=[])
+        )
+        self.send = self.enterContext(patch.object(run, "send_urgent_email"))
+        self.websites = {"sites": {"disabled.example": {"check": False}}}
+        first_seen = datetime.now(timezone.utc) - timedelta(hours=7)
+        run.save_tracking(
+            {
+                "incident_active": True,
+                "disabled_site_tracking": {
+                    "disabled.example": {"first_seen_disabled": first_seen.isoformat()}
+                },
+            }
+        )
+
+    def test_busy_heartbeat_still_runs_certificate_check_and_disabled_reminder(self):
+        with run.tracking_lock("heartbeat.lock"):
+            self.assertEqual(0, run.monitor_websites(self.websites))
+        self.heartbeat.assert_not_called()
+        self.certificates.assert_called_once_with(self.websites)
+        self.send.assert_called_once()
+        self.assertIn("MONITORING DISABLED REMINDER", self.send.call_args.kwargs["subject"])
+        self.assertTrue(run.load_tracking()["incident_active"])
+
+    def test_forced_certificate_check_can_run_while_heartbeat_is_busy(self):
+        run.update_certificate_tracking(run.utc_today_str())
+        with patch.object(run, "FORCE_CERTIFICATE_CHECK", True):
+            with run.tracking_lock("heartbeat.lock"):
+                self.assertEqual(0, run.monitor_websites(self.websites))
+        self.heartbeat.assert_not_called()
+        self.certificates.assert_called_once_with(self.websites)
+
+    def test_busy_certificate_pass_does_not_duplicate_checks_or_block_reminder(self):
+        with run.tracking_lock("certificate.lock"):
+            self.assertEqual(0, run.monitor_websites(self.websites))
+        self.heartbeat.assert_called_once_with(self.websites)
+        self.certificates.assert_not_called()
+        self.send.assert_called_once()
+        self.assertIn("MONITORING DISABLED REMINDER", self.send.call_args.kwargs["subject"])
+
+
 class AlertCadenceTests(unittest.TestCase):
     def test_alert_email_cadence_suppresses_short_incidents(self):
         self.assertFalse(run.should_send_alert_email(0))
@@ -723,8 +1028,8 @@ class AlertCadenceTests(unittest.TestCase):
 
     def test_alert_email_cadence_sends_every_fifteen_minutes_after_thirty(self):
         self.assertTrue(run.should_send_alert_email(30))
-        self.assertFalse(run.should_send_alert_email(31))
-        self.assertTrue(run.should_send_alert_email(45))
+        self.assertFalse(run.should_send_alert_email(31, last_reminder_window=2))
+        self.assertTrue(run.should_send_alert_email(45, last_reminder_window=2))
 
     def test_force_email_overrides_cadence(self):
         self.assertTrue(run.should_send_alert_email(0, force_email=True))
