@@ -1,5 +1,6 @@
 import copy
 import configparser
+import io
 import sys
 import tempfile
 import unittest
@@ -762,14 +763,48 @@ class HeartbeatSnoozeTests(unittest.TestCase):
     def test_command_records_exactly_24_hours_and_preserves_other_state(self):
         self.seed_incident(30, self.now)
         args = run.parse_args(["--snooze", "a.example"])
-        self.assertEqual(0, run.snooze_heartbeat_site(args.snooze, self.websites))
+        self.assertEqual(
+            0, run.snooze_heartbeat_site(args.snooze, self.websites, args.hours)
+        )
         tracking = run.load_tracking()
         self.assertEqual(
-            (self.now + timedelta(hours=24)).isoformat(),
-            tracking["heartbeat_snoozes"]["a.example"],
+            (self.now, self.now + timedelta(hours=24)),
+            run.read_heartbeat_snoozes(tracking)["a.example"],
         )
         self.assertEqual("2026-12-26", tracking["certificate_last_checked_date"])
         self.assertEqual(10, tracking["failures_total"])
+
+    def test_custom_duration_controls_expiry_reminder(self):
+        self.seed_incident(0, None)
+        args = run.parse_args(["--snooze", "a.example", "--hours", "48"])
+        self.assertEqual(
+            0, run.snooze_heartbeat_site(args.snooze, self.websites, args.hours)
+        )
+        started_at = self.now
+        deadline = started_at + timedelta(hours=48)
+        self.assertEqual(
+            (started_at, deadline),
+            run.read_heartbeat_snoozes(run.load_tracking())["a.example"],
+        )
+
+        run.ALERTS.append(self.alert("a.example", "failing"))
+        self.clock.now.return_value = started_at + timedelta(hours=24)
+        run.handle_heartbeat_alerts(self.websites, self.clock.now.return_value)
+        self.send.assert_not_called()
+
+        self.clock.now.return_value = deadline
+        run.handle_heartbeat_alerts(self.websites, deadline)
+        self.send.assert_called_once()
+        self.assertEqual({}, run.load_tracking()["heartbeat_snoozes"])
+
+    def test_duration_that_overflows_expiry_leaves_state_intact(self):
+        self.seed_incident(30, self.now)
+        tracking = run.load_tracking()
+        with self.assertLogs(run.LOGGER, "ERROR"):
+            self.assertEqual(
+                1, run.snooze_heartbeat_site("a.example", self.websites, 10**20)
+            )
+        self.assertEqual(tracking, run.load_tracking())
 
     def test_command_rejects_unknown_site_and_a_disabled_site(self):
         self.websites["sites"]["b.example"]["check"] = False
@@ -819,7 +854,7 @@ class HeartbeatSnoozeTests(unittest.TestCase):
 
     def test_pass_started_before_snooze_cannot_clear_it(self):
         check_started_at = self.now - timedelta(seconds=1)
-        self.assertEqual(0, run.snooze_heartbeat_site("a.example", self.websites))
+        self.assertEqual(0, run.snooze_heartbeat_site("a.example", self.websites, 6))
         run.handle_heartbeat_alerts(self.websites, check_started_at)
         self.assertIn("a.example", run.load_tracking()["heartbeat_snoozes"])
 
@@ -830,7 +865,8 @@ class HeartbeatSnoozeTests(unittest.TestCase):
     def test_invalid_snooze_deadline_does_not_block_other_alerts(self):
         self.seed_incident(10, self.now + timedelta(hours=1))
         state = run.load_tracking()
-        state["heartbeat_snoozes"]["b.example"] = "invalid"
+        # A partial custom window must be discarded without affecting a legacy snooze.
+        state["heartbeat_snoozes"]["b.example"] = {"deadline": self.now.isoformat()}
         run.save_tracking(state)
         other = self.alert("b.example", "other")
         run.ALERTS.extend([self.alert("a.example", "snoozed"), other])
@@ -840,8 +876,8 @@ class HeartbeatSnoozeTests(unittest.TestCase):
         self.assertIn("b.example", logs.output[0])
         self.render.assert_called_once_with([other])
         self.assertEqual(
-            {"a.example": state["heartbeat_snoozes"]["a.example"]},
-            run.load_tracking()["heartbeat_snoozes"],
+            {"a.example": (self.now - timedelta(hours=23), self.now + timedelta(hours=1))},
+            run.read_heartbeat_snoozes(run.load_tracking()),
         )
 
     def test_invalid_snooze_map_is_repaired_by_monitor_or_command(self):
@@ -856,10 +892,13 @@ class HeartbeatSnoozeTests(unittest.TestCase):
                     else:
                         run.handle_heartbeat_alerts(self.websites, self.now)
                 expected = (
-                    {"a.example": (self.now + timedelta(hours=24)).isoformat()}
-                    if use_command else {}
+                    {"a.example": (self.now, self.now + timedelta(hours=24))}
+                    if use_command
+                    else {}
                 )
-                self.assertEqual(expected, run.load_tracking()["heartbeat_snoozes"])
+                tracking = run.load_tracking()
+                self.assertIsInstance(tracking["heartbeat_snoozes"], dict)
+                self.assertEqual(expected, run.read_heartbeat_snoozes(tracking))
 
     def test_expiry_sends_once_off_cadence_using_shared_escalation_age(self):
         self.seed_incident(1441, self.now, last_reminder_window=96)
@@ -924,8 +963,8 @@ class HeartbeatSnoozeTests(unittest.TestCase):
         self.send.side_effect = renew_while_sending
         run.handle_heartbeat_alerts(self.websites, self.now)
         self.assertEqual(
-            (self.now + timedelta(hours=24)).isoformat(),
-            run.load_tracking()["heartbeat_snoozes"]["a.example"],
+            (self.now, self.now + timedelta(hours=24)),
+            run.read_heartbeat_snoozes(run.load_tracking())["a.example"],
         )
 
     def test_slow_passes_catch_up_once_per_reminder_window_and_escalate(self):
@@ -1090,6 +1129,23 @@ class EscalationRoutingTests(unittest.TestCase):
 
 
 class CliParsingTests(unittest.TestCase):
+    def test_snooze_hours_rejects_invalid_uses(self):
+        cases = (
+            (["--hours", "48"], "--hours requires --snooze SITE"),
+            (["--snooze", "a.example", "--hours", "0"], "positive whole number"),
+            (["--snooze", "a.example", "--hours", "-1"], "positive whole number"),
+            (["--snooze", "a.example", "--hours", "1.5"], "invalid int value"),
+        )
+        for argv, message in cases:
+            with (
+                self.subTest(argv=argv),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                with self.assertRaises(SystemExit) as error:
+                    run.parse_args(argv)
+                self.assertEqual(2, error.exception.code)
+                self.assertIn(message, stderr.getvalue())
+
     def test_parse_args_supports_safe_testing_flags(self):
         args = run.parse_args(
             ["--dry-run", "--force-email", "--force-certificate-check", "--log-level", "DEBUG"]

@@ -74,7 +74,7 @@ Useful testing flags:
 
 - `--dry-run` runs checks without writing `tracking.json`, creating response artifacts, or sending Mailgun email.
 - `--force-email` sends an alert to `ALERTS_EMAIL` for current heartbeat failures outside an active snooze, bypassing the normal email cadence and escalation routing.
-- `--snooze SITE` pauses heartbeat emails for a configured site for 24 hours.
+- `--snooze SITE [--hours HOURS]` pauses heartbeat emails for a configured site for 24 hours by default.
 - `--force-certificate-check` runs certificate checks even if they already ran today.
 - `--show-headers` includes response headers and body content in heartbeat alert emails.
 - `--take-screenshot` captures Selenium screenshots for failed checks when screenshots are enabled in `config.ini`.
@@ -95,9 +95,10 @@ On the monitor server, run this with the same account and installation used by c
 
 ```bash
 python run.py --snooze example.com
+python run.py --snooze example.com --hours 48
 ```
 
-The command stores a 24-hour deadline in `tracking.json` and prints its UTC expiry. Running it again starts a new 24-hour window. Heartbeat checks continue, and emails for other sites, certificate warnings, and disabled-site reminders continue on their existing schedules.
+Use `--hours` with a positive whole number of hours. The command stores the snooze window in `tracking.json` and prints its UTC expiry. Running it again starts a new window with the requested duration, or 24 hours if omitted. Heartbeat checks continue, and emails for other sites, certificate warnings, and disabled-site reminders continue on their existing schedules.
 
 The snooze clears when all endpoints for the site pass a heartbeat check that started after the snooze began. An email the monitor already selected can still arrive while the snooze is active.
 

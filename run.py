@@ -74,7 +74,7 @@ INHERITED_DNS_RECORD_TYPES = ("A", "AAAA", "MX", "TXT", "NS")
 # overrides the value.
 DEFAULT_ESCALATION_AFTER_MINUTES = 300
 HEARTBEAT_REMINDER_INTERVAL_MINUTES = 15
-HEARTBEAT_SNOOZE_DURATION = timedelta(hours=24)
+DEFAULT_HEARTBEAT_SNOOZE_HOURS = 24
 DRY_RUN = False
 FORCE_EMAIL = False
 FORCE_CERTIFICATE_CHECK = False
@@ -149,7 +149,12 @@ Sites are configured in sites.json. Domains with "check": true are checked.
     parser.add_argument(
         "--snooze",
         metavar="SITE",
-        help="Snooze heartbeat alert emails for a configured site for 24 hours and exit.",
+        help="Snooze heartbeat alert emails for a configured site and exit.",
+    )
+    parser.add_argument(
+        "--hours",
+        type=int,
+        help=f"Snooze duration in whole hours (default: {DEFAULT_HEARTBEAT_SNOOZE_HOURS}).",
     )
     parser.add_argument(
         "--force-certificate-check",
@@ -163,6 +168,13 @@ Sites are configured in sites.json. Domains with "check": true are checked.
         help="Console log verbosity.",
     )
     args = parser.parse_args(argv)
+    if args.hours is not None:
+        if args.snooze is None:
+            parser.error("--hours requires --snooze SITE")
+        if args.hours <= 0:
+            parser.error("--hours must be a positive whole number")
+    else:
+        args.hours = DEFAULT_HEARTBEAT_SNOOZE_HOURS
     if args.snooze is not None and (
         args.command != "monitor"
         or args.dry_run
@@ -190,9 +202,11 @@ Normal usage
 
 Snooze heartbeat emails
   python run.py --snooze example.com
-      Snooze a site from sites.json for 24 hours. Checks continue, and the
-      snooze clears on recovery. If failures persist at expiry, the next
-      scheduled check sends an alert using the normal escalation recipient.
+  python run.py --snooze example.com --hours 48
+      Snooze a site from sites.json for 24 hours by default, or specify a
+      positive whole number of hours. Checks continue, and the snooze clears
+      on recovery. If failures persist at expiry, the next scheduled check
+      sends an alert using the normal escalation recipient.
 
 Testing usage
   python run.py --dry-run
@@ -442,18 +456,38 @@ def read_heartbeat_snoozes(tracking):
         return {}
 
     snoozes = {}
-    for site, raw_deadline in raw_snoozes.items():
+    for site, raw_snooze in raw_snoozes.items():
         try:
-            deadline = datetime.fromisoformat(raw_deadline)
-            if deadline.tzinfo is None:
-                raise ValueError("A snooze deadline requires a time zone")
-            snoozes[site] = deadline.astimezone(timezone.utc)
-        except (TypeError, ValueError, OverflowError):
-            LOGGER.warning("Ignoring invalid heartbeat snooze deadline for %s.", site)
+            if isinstance(raw_snooze, dict):
+                started_at = datetime.fromisoformat(raw_snooze["started_at"])
+                deadline = datetime.fromisoformat(raw_snooze["deadline"])
+            else:
+                # Older records contain only the expiry and always lasted 24 hours.
+                deadline = datetime.fromisoformat(raw_snooze)
+                started_at = deadline - timedelta(hours=24)
+            if (
+                started_at.tzinfo is None
+                or deadline.tzinfo is None
+                or started_at >= deadline
+            ):
+                raise ValueError("A snooze requires an ordered, timezone-aware window")
+            snoozes[site] = (
+                started_at.astimezone(timezone.utc),
+                deadline.astimezone(timezone.utc),
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            LOGGER.warning("Ignoring invalid heartbeat snooze for %s.", site)
     return snoozes
 
 
-def snooze_heartbeat_site(site, websites):
+def store_heartbeat_snoozes(tracking, snoozes):
+    tracking["heartbeat_snoozes"] = {
+        site: {"started_at": started_at.isoformat(), "deadline": deadline.isoformat()}
+        for site, (started_at, deadline) in snoozes.items()
+    }
+
+
+def snooze_heartbeat_site(site, websites, hours=DEFAULT_HEARTBEAT_SNOOZE_HOURS):
     site_config = websites["sites"].get(site)
     if (
         not site_config
@@ -467,13 +501,15 @@ def snooze_heartbeat_site(site, websites):
         with tracking_lock():
             tracking = load_tracking(strict=True)
             snoozes = read_heartbeat_snoozes(tracking)
-            deadline = datetime.now(timezone.utc) + HEARTBEAT_SNOOZE_DURATION
-            snoozes[site] = deadline
-            tracking["heartbeat_snoozes"] = {
-                name: expires.isoformat() for name, expires in snoozes.items()
-            }
+            started_at = datetime.now(timezone.utc)
+            deadline = started_at + timedelta(hours=hours)
+            snoozes[site] = (started_at, deadline)
+            store_heartbeat_snoozes(tracking, snoozes)
             if not save_tracking(tracking):
                 return 1
+    except OverflowError:
+        LOGGER.error("Snooze duration is too large to store an expiry date.")
+        return 1
     except (OSError, ValueError) as exc:
         LOGGER.error("Could not update heartbeat snooze: %s", exc)
         return 1
@@ -1185,10 +1221,11 @@ def handle_heartbeat_alerts(websites, check_started_at):
         tracking = update_incident_tracking(len(ALERTS))
         now = datetime.now(timezone.utc)
         remaining_snoozes = {}
-        for site, deadline in read_heartbeat_snoozes(tracking).items():
+        snoozes = read_heartbeat_snoozes(tracking)
+        for site, (started_at, deadline) in snoozes.items():
             if site in failed_sites:
                 if deadline <= now:
-                    expired_snoozes[site] = deadline
+                    expired_snoozes[site] = (started_at, deadline)
                 else:
                     snoozed_sites.add(site)
             else:
@@ -1196,15 +1233,14 @@ def handle_heartbeat_alerts(websites, check_started_at):
                 checked = site_config.get("check") and site_config.get("endpoints")
                 # For a multi-endpoint site, every check must have begun
                 # after the snooze was entered before its result can clear it.
-                checked_after_snooze = (
-                    checked and check_started_at + HEARTBEAT_SNOOZE_DURATION > deadline
-                )
+                checked_after_snooze = checked and check_started_at > started_at
                 if checked_after_snooze or (not checked and deadline <= now):
                     continue
-            remaining_snoozes[site] = deadline.isoformat()
+            remaining_snoozes[site] = (started_at, deadline)
 
-        if remaining_snoozes != tracking.get("heartbeat_snoozes", {}):
-            tracking["heartbeat_snoozes"] = remaining_snoozes
+        previous_snoozes = tracking.get("heartbeat_snoozes", {})
+        store_heartbeat_snoozes(tracking, remaining_snoozes)
+        if tracking["heartbeat_snoozes"] != previous_snoozes:
             save_tracking(tracking)
 
     suppressed_nonces = {
@@ -1267,20 +1303,18 @@ def handle_heartbeat_alerts(websites, check_started_at):
     ):
         with tracking_lock():
             # An operator may renew a snooze while Mailgun is responding.
-            # Reload state and acknowledge only the deadlines this email sent.
+            # Match the full window so a renewal with the same expiry survives.
             latest = load_tracking()
             snoozes = read_heartbeat_snoozes(latest)
             acknowledged = {
                 site
-                for site, deadline in expired_snoozes.items()
-                if snoozes.get(site) == deadline
+                for site, window in expired_snoozes.items()
+                if snoozes.get(site) == window
             }
             if acknowledged:
-                latest["heartbeat_snoozes"] = {
-                    site: deadline.isoformat()
-                    for site, deadline in snoozes.items()
-                    if site not in acknowledged
-                }
+                for site in acknowledged:
+                    del snoozes[site]
+                store_heartbeat_snoozes(latest, snoozes)
             if reminder_due:
                 latest["heartbeat_last_reminder_window"] = (
                     duration_minutes // HEARTBEAT_REMINDER_INTERVAL_MINUTES
@@ -1882,7 +1916,7 @@ if __name__ == "__main__":
         except (OSError, ValueError) as exc:
             LOGGER.error("Could not load sites.json: %s", exc)
             sys.exit(1)
-        sys.exit(snooze_heartbeat_site(args.snooze, websites))
+        sys.exit(snooze_heartbeat_site(args.snooze, websites, args.hours))
 
     LOGGER.info("Reading data from config.ini")
     PARSER.read("config.ini")
