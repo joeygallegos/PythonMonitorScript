@@ -100,6 +100,8 @@ python run.py --snooze example.com --hours 48
 
 Use `--hours` with a positive whole number of hours. The command stores the snooze window in `tracking.json` and prints its UTC expiry. Running it again starts a new window with the requested duration, or 24 hours if omitted. Heartbeat checks continue, and emails for other sites, certificate warnings, and disabled-site reminders continue on their existing schedules.
 
+After saving the snooze, the command sends a confirmation to `ALERTS_EMAIL` using the existing Mailgun settings. The email includes the site and its UTC expiry. If Mailgun acceptance can’t be confirmed, the command warns you and exits successfully because the snooze is already in effect. Confirmation emails are attempted once per command.
+
 The snooze clears when all endpoints for the site pass a heartbeat check that started after the snooze began. An email the monitor already selected can still arrive while the snooze is active.
 
 The monitor keeps deadlines in the original `tracking.json` format so older releases can still honor active snoozes after a rollback. If you are upgrading from the first release with `--hours`, let the updated monitor complete a heartbeat pass before rolling back so it can convert existing records. The release before `--hours` still assumes a 24-hour duration when deciding whether a healthy check can clear a snooze.

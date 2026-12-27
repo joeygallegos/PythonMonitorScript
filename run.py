@@ -204,7 +204,8 @@ Snooze heartbeat emails
   python run.py --snooze example.com
   python run.py --snooze example.com --hours 48
       Snooze a site from sites.json for 24 hours by default, or specify a
-      positive whole number of hours. Checks continue, and the snooze clears
+      positive whole number of hours. The command sends confirmation to
+      ALERTS_EMAIL after saving. Checks continue, and the snooze clears
       on recovery. If failures persist at expiry, the next scheduled check
       sends an alert using the normal escalation recipient.
 
@@ -539,8 +540,40 @@ def snooze_heartbeat_site(site, websites, hours=DEFAULT_HEARTBEAT_SNOOZE_HOURS):
         LOGGER.error("Could not update heartbeat snooze: %s", exc)
         return 1
 
-    print(f"Heartbeat emails for {site} snoozed until {deadline.isoformat()} (UTC).")
+    confirmation = (
+        f"Heartbeat emails for {site} snoozed until {deadline.isoformat()} (UTC)."
+    )
+    print(confirmation, flush=True)
+    # Confirm only after saving and releasing the lock so a slow Mailgun
+    # request cannot hold up monitor state updates.
+    send_snooze_confirmation(site, confirmation)
     return 0
+
+
+def send_snooze_confirmation(site, confirmation):
+    if requests is None:
+        LOGGER.warning("Snooze saved, but email confirmation requires requests.")
+        return
+
+    try:
+        PARSER.read("config.ini")
+        to_address = PARSER.get("DEFAULT", "ALERTS_EMAIL")
+        response = post_mailgun_email(
+            to_address,
+            f"Heartbeat snooze applied for {site}",
+            {"text": f"{confirmation}\n\nThe snooze clears early if the site recovers."},
+        )
+    except (configparser.Error, OSError, ValueError):
+        LOGGER.warning("Snooze saved, but email confirmation could not be sent or verified.")
+        return
+
+    if 200 <= response.status_code < 300:
+        LOGGER.info("Mailgun accepted the snooze confirmation.")
+    else:
+        LOGGER.warning(
+            "Snooze saved, but Mailgun did not accept the confirmation (HTTP %s).",
+            response.status_code,
+        )
 
 
 def update_incident_tracking(alert_count: int):
@@ -1663,7 +1696,17 @@ def send_urgent_email(
         return None
 
     LOGGER.info("Posting request to Mailgun for %s", to_address)
-    email_post = requests.post(
+    email_post = post_mailgun_email(to_address, subject, {"html": html_template}, files)
+    if email_post.status_code >= 400:
+        LOGGER.error("Mailgun returned %s: %s", email_post.status_code, email_post.text)
+    else:
+        LOGGER.info("Mailgun returned %s: %s", email_post.status_code, email_post.text)
+    LOGGER.debug("Mailgun response headers: %s", email_post.headers)
+    return email_post
+
+
+def post_mailgun_email(to_address, subject, body, files=()):
+    return requests.post(
         f"https://api.mailgun.net/v3/{PARSER.get('DEFAULT', 'MAILGUN_DOMAIN')}/messages",
         auth=("api", PARSER.get("DEFAULT", "MAILGUN_PRIVATE_KEY")),
         files=files,
@@ -1671,16 +1714,10 @@ def send_urgent_email(
             "from": PARSER.get("DEFAULT", "MAILGUN_FROM"),
             "to": [to_address],
             "subject": subject,
-            "html": html_template,
+            **body,
         },
         timeout=20,
     )
-    if email_post.status_code >= 400:
-        LOGGER.error("Mailgun returned %s: %s", email_post.status_code, email_post.text)
-    else:
-        LOGGER.info("Mailgun returned %s: %s", email_post.status_code, email_post.text)
-    LOGGER.debug("Mailgun response headers: %s", email_post.headers)
-    return email_post
 
 
 # get json object from the file

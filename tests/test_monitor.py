@@ -736,12 +736,18 @@ class HeartbeatSnoozeTests(unittest.TestCase):
         parser["DEFAULT"] = {
             "ALERTS_EMAIL": "alerts@example.com",
             "ESCALATION_EMAIL": "escalation@example.com",
+            "MAILGUN_DOMAIN": "mg.example.com",
+            "MAILGUN_PRIVATE_KEY": "test-key",
+            "MAILGUN_FROM": "monitor@example.com",
         }
         self.enterContext(patch.object(run, "PARSER", parser))
+        self.enterContext(patch.object(parser, "read"))
         self.enterContext(patch.object(run, "ALERTS", []))
         self.render = self.enterContext(patch.object(run, "get_email_markup"))
         self.send = self.enterContext(patch.object(run, "send_urgent_email"))
         self.send.return_value = SimpleNamespace(status_code=200)
+        self.post = self.enterContext(patch.object(run.requests, "post", create=True))
+        self.post.return_value = SimpleNamespace(status_code=200)
 
     def alert(self, site, nonce, endpoint="/"):
         return {"alert": {"site": site, "nonce": nonce, "endpoint": endpoint}}
@@ -773,6 +779,45 @@ class HeartbeatSnoozeTests(unittest.TestCase):
         )
         self.assertEqual("2026-12-26", tracking["certificate_last_checked_date"])
         self.assertEqual(10, tracking["failures_total"])
+
+    def test_confirmation_posts_after_saving_and_releasing_tracking_lock(self):
+        deadline = self.now + timedelta(hours=48)
+
+        def verify_confirmation(url, *, data, **kwargs):
+            with run.tracking_lock(wait=False) as acquired:
+                self.assertTrue(acquired)
+                tracking = run.load_tracking()
+                self.assertEqual(
+                    deadline.isoformat(), tracking["heartbeat_snoozes"]["a.example"]
+                )
+            self.assertEqual("https://api.mailgun.net/v3/mg.example.com/messages", url)
+            self.assertEqual(["alerts@example.com"], data["to"])
+            self.assertEqual("Heartbeat snooze applied for a.example", data["subject"])
+            self.assertIn(deadline.isoformat(), data["text"])
+            return SimpleNamespace(status_code=200)
+
+        self.post.side_effect = verify_confirmation
+        self.assertEqual(0, run.snooze_heartbeat_site("a.example", self.websites, 48))
+        self.post.assert_called_once()
+
+    def test_confirmation_failure_leaves_snooze_in_effect(self):
+        for status in (503, None):
+            with self.subTest(status=status):
+                self.post.reset_mock(return_value=True, side_effect=True)
+                if status is None:
+                    self.post.side_effect = run.requests.exceptions.RequestException()
+                else:
+                    self.post.return_value = SimpleNamespace(status_code=status)
+                with self.assertLogs(run.LOGGER, "WARNING") as logs:
+                    self.assertEqual(0, run.snooze_heartbeat_site("a.example", self.websites))
+                self.assertIn("Snooze saved", logs.output[0])
+                self.assertIn("a.example", run.load_tracking()["heartbeat_snoozes"])
+                self.post.assert_called_once()
+
+    def test_failed_save_does_not_send_confirmation(self):
+        with patch.object(run, "save_tracking", return_value=False):
+            self.assertEqual(1, run.snooze_heartbeat_site("a.example", self.websites))
+        self.post.assert_not_called()
 
     def test_custom_duration_controls_expiry_reminder(self):
         self.seed_incident(0, None)
