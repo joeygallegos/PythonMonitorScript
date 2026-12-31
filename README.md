@@ -108,19 +108,21 @@ The monitor keeps deadlines in the original `tracking.json` format so older rele
 
 If the site is still failing at expiry, the next scheduled check attempts an immediate reminder. The shared incident start time still determines escalation, so time spent snoozed counts toward it. If Mailgun rejects the email or the monitor cannot confirm acceptance, the monitor retries on the next check while the site is still failing. If Mailgun accepted the email but its response was lost or the monitor could not save the acknowledgment, the retry may send a duplicate. The usual cadence resumes once acceptance has been saved.
 
-The cron account needs permission to create lock files and replace `tracking.json` in the monitor directory. If a heartbeat pass is still running, the next invocation skips the overlapping heartbeat checks and continues with disabled-site reminders and certificate checks.
+The cron account needs permission to create lock files and replace `tracking.json` in the monitor directory. An invocation skips any heartbeat, disabled-site reminder, or certificate pass that is already running and continues with the other passes.
 
 ### Disabled site reminders
 Sites with `"check": false` are intentionally skipped by heartbeat and certificate monitoring. If a site remains disabled for 6 hours, the script sends one consolidated reminder email to `ALERTS_EMAIL` identifying the disabled site or sites.
 
-Disabled-site reminders repeat every 6 hours while monitoring remains disabled. Set `"check": true` in `sites.json` to resume monitoring and clear the reminder state for that site.
+Disabled-site reminders repeat every 6 hours after Mailgun accepts the previous reminder. If an email attempt fails, the monitor exits with status `1` after its other passes and retries on the next run if the site remains disabled. Set `"check": true` in `sites.json` to resume monitoring and clear the reminder state for that site.
 
 ### Certificate monitoring
 The script also checks HTTPS certificate expiration for every domain in `sites.json` where `check` is set to `true` and `scheme` is `https`.
 
 Because the cronjob runs every minute, certificate checks are gated by `tracking.json` and only run once per UTC day. If a certificate expires in 10 days or less, or if the certificate cannot be fetched or parsed, the script sends a Mailgun alert email using the same email template flow as heartbeat alerts.
 
-Certificate state is tracked with `certificate_last_checked_date` and `certificate_last_alerted_date` in `tracking.json`.
+Certificate state is tracked in `tracking.json`. If Mailgun rejects the warning or the request fails, the monitor exits with status `1` and retries the saved warning on the next run. A new daily check refreshes the pending warning. The monitor updates `certificate_last_alerted_date` after Mailgun accepts the email.
+
+A state-write failure also returns status `1`. The monitor still attempts a due warning or reminder, so an email may repeat if Mailgun accepts it but the acknowledgement cannot be saved.
 
 ### HTTP endpoints
 Sites default to HTTPS. To monitor a local HTTP-only server, set `scheme` to `http` on that site in `sites.json`:

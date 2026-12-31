@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, call, patch
 
 
 def install_import_stubs():
@@ -87,14 +87,14 @@ class CertificateMonitoringTests(unittest.TestCase):
 
         self.patch_tracking_io(original_state, saved_state)
 
-        updated = run.update_certificate_tracking("2026-06-06", alerted=True)
+        pending = {"html": "warning", "count": 1}
+        run.update_certificate_tracking("2026-06-06", pending)
 
-        self.assertTrue(updated["incident_active"])
-        self.assertEqual("2026-06-06T10:00:00+00:00", updated["incident_start"])
-        self.assertEqual(3, updated["failures_total"])
-        self.assertEqual("2026-06-06", updated["certificate_last_checked_date"])
-        self.assertEqual("2026-06-06", updated["certificate_last_alerted_date"])
-        self.assertEqual(updated, saved_state)
+        for key, value in original_state.items():
+            self.assertEqual(value, saved_state[key])
+        self.assertEqual("2026-06-06", saved_state["certificate_last_checked_date"])
+        self.assertEqual(pending, saved_state["certificate_pending_alert"])
+        self.assertNotIn("certificate_last_alerted_date", saved_state)
 
     def patch_tracking_io(self, original_state, saved_state):
         self.addCleanup(setattr, run, "load_tracking", run.load_tracking)
@@ -516,16 +516,15 @@ class DisabledSiteTrackingTests(unittest.TestCase):
         saved_state = {}
         self.patch_tracking_io({"disabled_site_tracking": {}}, saved_state)
 
-        updated, reminders = run.update_disabled_site_tracking(
+        _, reminders = run.update_disabled_site_tracking(
             self.make_sites({"example.com": False}), self.now
         )
 
         self.assertEqual([], reminders)
         self.assertEqual(
             "2026-06-06T12:00:00+00:00",
-            updated["disabled_site_tracking"]["example.com"]["first_seen_disabled"],
+            saved_state["disabled_site_tracking"]["example.com"]["first_seen_disabled"],
         )
-        self.assertEqual(updated, saved_state)
 
     def test_disabled_site_tracking_does_not_remind_before_six_hours(self):
         saved_state = {}
@@ -542,7 +541,7 @@ class DisabledSiteTrackingTests(unittest.TestCase):
             saved_state,
         )
 
-        _updated, reminders = run.update_disabled_site_tracking(
+        _, reminders = run.update_disabled_site_tracking(
             self.make_sites({"example.com": False}), self.now
         )
 
@@ -566,15 +565,14 @@ class DisabledSiteTrackingTests(unittest.TestCase):
             saved_state,
         )
 
-        _updated, reminders = run.update_disabled_site_tracking(
+        _, reminders = run.update_disabled_site_tracking(
             self.make_sites({"example.com": False}), self.now
         )
 
         self.assertEqual(1, len(reminders))
         self.assertEqual("example.com", reminders[0]["site"])
         self.assertEqual(360, reminders[0]["disabled_minutes"])
-        self.assertEqual(
-            "2026-06-06T12:00:00+00:00",
+        self.assertIsNone(
             saved_state["disabled_site_tracking"]["example.com"]["last_reminder_sent"],
         )
 
@@ -593,7 +591,7 @@ class DisabledSiteTrackingTests(unittest.TestCase):
             saved_state,
         )
 
-        _updated, reminders = run.update_disabled_site_tracking(
+        _, reminders = run.update_disabled_site_tracking(
             self.make_sites({"example.com": False}), self.now
         )
 
@@ -618,14 +616,14 @@ class DisabledSiteTrackingTests(unittest.TestCase):
             saved_state,
         )
 
-        _updated, reminders = run.update_disabled_site_tracking(
+        _, reminders = run.update_disabled_site_tracking(
             self.make_sites({"example.com": False}), self.now
         )
 
         self.assertEqual(1, len(reminders))
         self.assertEqual("example.com", reminders[0]["site"])
         self.assertEqual(
-            "2026-06-06T12:00:00+00:00",
+            "2026-06-06T06:00:00+00:00",
             saved_state["disabled_site_tracking"]["example.com"]["last_reminder_sent"],
         )
 
@@ -644,12 +642,11 @@ class DisabledSiteTrackingTests(unittest.TestCase):
             saved_state,
         )
 
-        updated, reminders = run.update_disabled_site_tracking(
+        _, reminders = run.update_disabled_site_tracking(
             self.make_sites({"example.com": True}), self.now
         )
 
         self.assertEqual([], reminders)
-        self.assertEqual({}, updated["disabled_site_tracking"])
         self.assertEqual({}, saved_state["disabled_site_tracking"])
 
     def test_disabled_site_tracking_removes_sites_no_longer_configured(self):
@@ -667,12 +664,11 @@ class DisabledSiteTrackingTests(unittest.TestCase):
             saved_state,
         )
 
-        updated, reminders = run.update_disabled_site_tracking(
+        _, reminders = run.update_disabled_site_tracking(
             self.make_sites({"example.com": True}), self.now
         )
 
         self.assertEqual([], reminders)
-        self.assertEqual({}, updated["disabled_site_tracking"])
         self.assertEqual({}, saved_state["disabled_site_tracking"])
 
     def test_update_incident_tracking_reset_preserves_disabled_site_tracking(self):
@@ -791,6 +787,7 @@ class HeartbeatSnoozeTests(unittest.TestCase):
                     deadline.isoformat(), tracking["heartbeat_snoozes"]["a.example"]
                 )
             self.assertEqual("https://api.mailgun.net/v3/mg.example.com/messages", url)
+            self.assertFalse(kwargs["allow_redirects"])
             self.assertEqual(["alerts@example.com"], data["to"])
             self.assertEqual("Heartbeat snooze applied for a.example", data["subject"])
             self.assertIn(deadline.isoformat(), data["text"])
@@ -1101,6 +1098,28 @@ class HeartbeatSnoozeTests(unittest.TestCase):
         self.assertNotIn("heartbeat_last_reminder_window", run.load_tracking())
 
 
+class HeartbeatExecutionTests(unittest.TestCase):
+    def test_heartbeat_creates_an_event_loop_on_each_run(self):
+        sites = {
+            "sites": {
+                "enabled.example": {
+                    "check": True,
+                    "endpoints": {"/one": {}, "/two": {}},
+                },
+                "disabled.example": {"check": False, "endpoints": {"/skip": {}}},
+            },
+        }
+        with patch.object(run, "do_endpoint_check", new_callable=AsyncMock) as check:
+            run.do_heartbeat_check(sites)
+            run.do_heartbeat_check(sites)
+
+        expected_pass = [
+            call(sites, "enabled.example", "/one"),
+            call(sites, "enabled.example", "/two"),
+        ]
+        self.assertEqual(expected_pass * 2, check.await_args_list)
+
+
 class MonitorOverlapTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
@@ -1113,7 +1132,11 @@ class MonitorOverlapTests(unittest.TestCase):
         self.certificates = self.enterContext(
             patch.object(run, "do_certificate_checks", return_value=[])
         )
-        self.send = self.enterContext(patch.object(run, "send_urgent_email"))
+        self.send = self.enterContext(
+            patch.object(
+                run, "send_urgent_email", return_value=SimpleNamespace(status_code=200)
+            )
+        )
         self.websites = {"sites": {"disabled.example": {"check": False}}}
         first_seen = datetime.now(timezone.utc) - timedelta(hours=7)
         run.save_tracking(
@@ -1149,6 +1172,128 @@ class MonitorOverlapTests(unittest.TestCase):
         self.certificates.assert_not_called()
         self.send.assert_called_once()
         self.assertIn("MONITORING DISABLED REMINDER", self.send.call_args.kwargs["subject"])
+
+
+    def test_busy_disabled_reminder_does_not_duplicate_send_or_block_certificates(self):
+        with run.tracking_lock("disabled-reminders.lock"):
+            self.assertEqual(0, run.monitor_websites(self.websites))
+        self.send.assert_not_called()
+        self.certificates.assert_called_once_with(self.websites)
+
+    def test_mailgun_failure_retries_disabled_reminder_without_blocking_certificates(self):
+        self.send.side_effect = [
+            run.requests.exceptions.RequestException("test connection failure"),
+            SimpleNamespace(status_code=200),
+        ]
+        self.assertEqual(1, run.monitor_websites(self.websites))
+        self.certificates.assert_called_once_with(self.websites)
+        state = run.load_tracking()["disabled_site_tracking"]["disabled.example"]
+        self.assertIsNone(state["last_reminder_sent"])
+
+        self.assertEqual(0, run.monitor_websites(self.websites))
+        state = run.load_tracking()["disabled_site_tracking"]["disabled.example"]
+        self.assertTrue(state["last_reminder_sent"])
+        self.assertEqual(0, run.monitor_websites(self.websites))
+        self.assertEqual(2, self.send.call_count)
+
+    def test_certificate_email_retries_without_rechecking_certificates(self):
+        self.websites["sites"].clear()
+        self.certificates.return_value = [
+            {
+                "domain": "certificate.example",
+                "expires_at": datetime(2026, 6, 6, 12, tzinfo=timezone.utc),
+                "days_remaining": 2,
+                "exception": None,
+            }
+        ]
+        self.send.side_effect = [
+            SimpleNamespace(status_code=503),
+            SimpleNamespace(status_code=302),
+            SimpleNamespace(status_code=202),
+        ]
+
+        with patch.object(run, "utc_today_str", return_value="2026-06-04"):
+            self.assertEqual(1, run.monitor_websites(self.websites))
+            tracking = run.load_tracking()
+            self.assertEqual("2026-06-04", tracking["certificate_last_checked_date"])
+            self.assertIsNone(tracking.get("certificate_last_alerted_date"))
+            self.assertEqual(1, tracking["certificate_pending_alert"]["count"])
+            self.assertEqual(1, run.monitor_websites(self.websites))
+            self.assertIn("certificate_pending_alert", run.load_tracking())
+            self.assertEqual(0, run.monitor_websites(self.websites))
+            self.assertEqual(0, run.monitor_websites(self.websites))
+
+        self.certificates.assert_called_once_with(self.websites)
+        self.assertEqual([self.send.call_args_list[0]] * 3, self.send.call_args_list)
+        tracking = run.load_tracking()
+        self.assertEqual("2026-06-04", tracking["certificate_last_alerted_date"])
+        self.assertNotIn("certificate_pending_alert", tracking)
+
+    def test_new_daily_result_clears_a_stale_certificate_warning(self):
+        run.update_certificate_tracking(
+            "2026-06-04",
+            {"html": "warning", "count": 1, "observed_at": "2026-06-04T12:00:00+00:00"},
+        )
+        self.websites["sites"].clear()
+        with patch.object(run, "utc_today_str", return_value="2026-06-05"):
+            self.assertEqual(0, run.monitor_websites(self.websites))
+
+        self.certificates.assert_called_once_with(self.websites)
+        self.send.assert_not_called()
+        tracking = run.load_tracking()
+        self.assertEqual("2026-06-05", tracking["certificate_last_checked_date"])
+        self.assertNotIn("certificate_pending_alert", tracking)
+
+    def test_certificate_warning_is_attempted_when_daily_state_cannot_be_saved(self):
+        self.websites["sites"].clear()
+        self.certificates.return_value = [
+            {"domain": "certificate.example", "expires_at": None, "exception": "TLS error"},
+        ]
+        save = run.save_tracking
+
+        def save_without_certificate_state(tracking):
+            if "certificate_pending_alert" in tracking:
+                return False
+            return save(tracking)
+
+        with patch.object(run, "save_tracking", side_effect=save_without_certificate_state):
+            self.assertEqual(1, run.monitor_websites(self.websites))
+
+        self.send.assert_called_once()
+        self.assertIn("CERTIFICATE EXPIRY WARNING", self.send.call_args.kwargs["subject"])
+        self.assertIsNone(run.load_tracking().get("certificate_last_alerted_date"))
+
+    def test_unsaved_new_disabled_site_reports_failure_before_reminder_is_due(self):
+        run.save_tracking({"disabled_site_tracking": {}})
+        save = run.save_tracking
+
+        def save_without_disabled_site(tracking):
+            if tracking.get("disabled_site_tracking"):
+                return False
+            return save(tracking)
+
+        with patch.object(run, "save_tracking", side_effect=save_without_disabled_site):
+            self.assertEqual(1, run.monitor_websites(self.websites))
+
+        self.send.assert_not_called()
+        self.certificates.assert_called_once_with(self.websites)
+        self.assertEqual({}, run.load_tracking()["disabled_site_tracking"])
+
+    def test_dry_run_leaves_due_reminders_unacknowledged(self):
+        today = "2026-06-04"
+        run.update_certificate_tracking(
+            today,
+            {"html": "warning", "count": 1, "observed_at": "2026-06-04T12:00:00+00:00"},
+        )
+        before = run.load_tracking()
+        self.send.return_value = None
+        with patch.object(run, "DRY_RUN", True), patch.object(
+            run, "utc_today_str", return_value=today
+        ):
+            self.assertEqual(0, run.monitor_websites(self.websites))
+        self.assertEqual(2, self.send.call_count)
+        self.certificates.assert_not_called()
+        self.assertEqual(before, run.load_tracking())
 
 
 class AlertCadenceTests(unittest.TestCase):

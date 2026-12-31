@@ -1103,17 +1103,19 @@ async def do_endpoint_check(sites, site, endpoint):
 
 
 def do_heartbeat_check(sites):
-    # Run all configured endpoint checks. This function currently steps through
-    # each endpoint synchronously by repeatedly driving the event loop.
+    # Cron starts without a current event loop on newer Python versions.
+    asyncio.run(check_heartbeat_endpoints(sites))
+
+
+async def check_heartbeat_endpoints(sites):
     print("do_heartbeat_check started")
-    loop = asyncio.get_event_loop()
     for site in sites["sites"]:
         should_check = sites["sites"][site]["check"]
         if should_check:
             print("    ")
             print("Starting checks for " + get_site_scheme(sites["sites"][site]) + "://" + site)
             for endpoint in sites["sites"][site]["endpoints"]:
-                loop.run_until_complete(do_endpoint_check(sites, site, endpoint))
+                await do_endpoint_check(sites, site, endpoint)
         else:
             print("check variable set to false for " + site)
 
@@ -1142,15 +1144,16 @@ def should_run_certificate_check(tracking=None, today=None):
     return tracking.get("certificate_last_checked_date") != today
 
 
-def update_certificate_tracking(checked_date, alerted=False):
-    # Record that the daily certificate pass happened. If an alert email was
-    # sent, also remember that date for future reporting/debugging.
+def update_certificate_tracking(checked_date, pending_alert=None):
+    # Save the daily result before sending so a later invocation can retry
+    # the warning without repeating certificate lookups.
     tracking = load_tracking()
     tracking["certificate_last_checked_date"] = checked_date
-    if alerted:
-        tracking["certificate_last_alerted_date"] = checked_date
-    save_tracking(tracking)
-    return tracking
+    if pending_alert:
+        tracking["certificate_pending_alert"] = pending_alert
+    else:
+        tracking.pop("certificate_pending_alert", None)
+    return save_tracking(tracking)
 
 
 def parse_tracking_timestamp(timestamp):
@@ -1209,7 +1212,6 @@ def update_disabled_site_tracking(sites, now=None):
             )
 
         if should_remind:
-            last_reminder_sent = now_text
             reminder_sites.append(
                 {
                     "site": site,
@@ -1227,8 +1229,7 @@ def update_disabled_site_tracking(sites, now=None):
     # Sites that are re-enabled or removed from sites.json are intentionally
     # omitted from the rebuilt map, which clears their disabled reminder state.
     tracking["disabled_site_tracking"] = updated_disabled_tracking
-    save_tracking(tracking)
-    return tracking, reminder_sites
+    return save_tracking(tracking), reminder_sites
 
 
 def get_disabled_site_email_markup(disabled_sites):
@@ -1332,30 +1333,24 @@ def handle_heartbeat_alerts(websites, check_started_at):
     # reminder. Apply the same selection to response bodies and screenshots.
     email_nonces = {alert["alert"]["nonce"] for alert in email_alerts}
     html_body = get_email_markup(email_alerts)
-    try:
-        response = send_urgent_email(
-            html_body,
-            len(email_alerts),
-            duration_str,
-            tracking["incident_start"],
-            to_email,
-            incident_observations=tracking["failures_total"],
-            excluded_attachment_nonces={
-                alert["alert"]["nonce"] for alert in ALERTS
-            } - email_nonces,
-        )
-    except requests.exceptions.RequestException as exc:
-        # Leave expiry reminders pending and let the other monitor checks run.
-        LOGGER.error("Could not send heartbeat email: %s", exc)
-        return suppressed_nonces
+    accepted = send_monitor_email(
+        html_body,
+        len(email_alerts),
+        duration_str,
+        tracking["incident_start"],
+        to_email,
+        incident_observations=tracking["failures_total"],
+        excluded_attachment_nonces={
+            alert["alert"]["nonce"] for alert in ALERTS
+        } - email_nonces,
+    )
     # Record reminder delivery only after Mailgun accepts a scheduled email.
     # A forced test leaves the regular, possibly escalated, notification due.
     reminder_due = on_cadence and duration_minutes >= 30
     if (
         (expired_snoozes or reminder_due)
         and not FORCE_EMAIL
-        and response is not None
-        and 200 <= response.status_code < 300
+        and accepted
     ):
         with tracking_lock():
             # An operator may renew a snooze while Mailgun is responding.
@@ -1697,11 +1692,10 @@ def send_urgent_email(
 
     LOGGER.info("Posting request to Mailgun for %s", to_address)
     email_post = post_mailgun_email(to_address, subject, {"html": html_template}, files)
-    if email_post.status_code >= 400:
-        LOGGER.error("Mailgun returned %s: %s", email_post.status_code, email_post.text)
+    if 200 <= email_post.status_code < 300:
+        LOGGER.info("Mailgun accepted the email (HTTP %s).", email_post.status_code)
     else:
-        LOGGER.info("Mailgun returned %s: %s", email_post.status_code, email_post.text)
-    LOGGER.debug("Mailgun response headers: %s", email_post.headers)
+        LOGGER.error("Mailgun did not accept the email (HTTP %s).", email_post.status_code)
     return email_post
 
 
@@ -1716,8 +1710,22 @@ def post_mailgun_email(to_address, subject, body, files=()):
             "subject": subject,
             **body,
         },
+        # A redirect to a successful GET would otherwise appear to accept the
+        # original send, even though the redirected request carried no email.
+        allow_redirects=False,
         timeout=20,
     )
+
+
+def send_monitor_email(*args, **kwargs):
+    try:
+        response = send_urgent_email(*args, **kwargs)
+    except requests.exceptions.RequestException as exc:
+        # Keep pending alerts due and avoid logging transport details that may
+        # include request data. The other monitor passes can still run.
+        LOGGER.error("Could not send monitor email (%s).", type(exc).__name__)
+        return False
+    return response is not None and 200 <= response.status_code < 300
 
 
 # get json object from the file
@@ -1826,6 +1834,102 @@ def get_pretty_time(then, now=datetime.now(), interval="default"):
     }[interval]
 
 
+def run_disabled_site_reminders(websites, suppressed_nonces):
+    # Hold the pass lock through delivery so overlapping cron invocations
+    # cannot both send the same reminder. Other checks can still update state.
+    with tracking_lock("disabled-reminders.lock", wait=False) as acquired:
+        if not acquired:
+            return True
+        with tracking_lock():
+            state_saved, reminders = update_disabled_site_tracking(websites)
+        if not reminders:
+            return bool(state_saved or DRY_RUN)
+
+        oldest_disabled = min(item["first_seen_disabled"] for item in reminders)
+        longest_disabled = max(item["disabled_minutes"] for item in reminders)
+        accepted = send_monitor_email(
+            get_disabled_site_email_markup(reminders),
+            len(reminders),
+            format_duration_minutes(longest_disabled),
+            oldest_disabled,
+            PARSER.get("DEFAULT", "ALERTS_EMAIL"),
+            subject="MONITORING DISABLED REMINDER - PythonMonitorScript",
+            excluded_attachment_nonces=suppressed_nonces,
+        )
+        if not accepted:
+            return DRY_RUN
+
+        with tracking_lock():
+            # Reload after delivery so concurrent heartbeat and certificate
+            # updates survive this acknowledgement.
+            tracking = load_tracking()
+            disabled_tracking = tracking.get("disabled_site_tracking", {})
+            sent_at = now_iso()
+            for reminder in reminders:
+                site_state = disabled_tracking.get(reminder["site"], {})
+                if site_state.get("first_seen_disabled") == reminder["first_seen_disabled"]:
+                    site_state["last_reminder_sent"] = sent_at
+            acknowledged = save_tracking(tracking)
+            return state_saved and acknowledged
+
+
+def run_certificate_pass(websites, suppressed_nonces):
+    # Keep the daily gate, any retry, and its acknowledgement in one pass.
+    with tracking_lock("certificate.lock", wait=False) as acquired:
+        if not acquired:
+            if FORCE_CERTIFICATE_CHECK:
+                LOGGER.error("A certificate check is already running.")
+            return not FORCE_CERTIFICATE_CHECK
+
+        with tracking_lock():
+            tracking = load_tracking()
+        today = utc_today_str()
+        pending = tracking.get("certificate_pending_alert")
+        state_saved = True
+        if FORCE_CERTIFICATE_CHECK or should_run_certificate_check(tracking, today):
+            if FORCE_CERTIFICATE_CHECK:
+                LOGGER.info("Forcing certificate checks despite daily gate")
+            alerts = do_certificate_checks(websites)
+            # Today's result supersedes an older warning if the certificate
+            # was renewed or the site was removed from monitoring.
+            pending = None
+            if alerts:
+                pending = {
+                    "html": get_certificate_email_markup(alerts),
+                    "count": len(alerts),
+                    "observed_at": now_iso(),
+                }
+            if not DRY_RUN:
+                with tracking_lock():
+                    state_saved = update_certificate_tracking(today, pending)
+        else:
+            print(f"⏳ Skipping certificate checks — already checked on {today}")
+
+        if not pending:
+            return state_saved
+        accepted = send_monitor_email(
+            pending["html"],
+            pending["count"],
+            "0m 0s",
+            pending["observed_at"],
+            PARSER.get("DEFAULT", "ALERTS_EMAIL"),
+            subject="CERTIFICATE EXPIRY WARNING - PythonMonitorScript",
+            excluded_attachment_nonces=suppressed_nonces,
+        )
+        if not accepted:
+            return DRY_RUN
+        if not state_saved:
+            # Still attempt the warning on a write failure. Leave the daily
+            # pass due and avoid acknowledging an older result on disk.
+            return False
+
+        with tracking_lock():
+            tracking = load_tracking()
+            tracking.pop("certificate_pending_alert", None)
+            tracking["certificate_last_alerted_date"] = utc_today_str()
+            return save_tracking(tracking)
+
+
 def monitor_websites(websites):
     global BROWSER
 
@@ -1854,66 +1958,8 @@ def monitor_websites(websites):
             do_heartbeat_check(websites)
             suppressed_nonces = handle_heartbeat_alerts(websites, check_started_at)
 
-    with tracking_lock():
-        _, disabled_site_reminders = update_disabled_site_tracking(websites)
-    if disabled_site_reminders:
-        # Send one email for all sites that are currently due. The shared email
-        # template expects one incident start/duration, so use the oldest start
-        # and longest duration as the summary values while the body lists each
-        # affected site with its own duration.
-        oldest_disabled_site = min(
-            disabled_site_reminders, key=lambda item: item["first_seen_disabled"]
-        )
-        longest_disabled_minutes = max(
-            item["disabled_minutes"] for item in disabled_site_reminders
-        )
-        print(
-            f"📧 Sending disabled monitoring reminder for {len(disabled_site_reminders)} site(s)..."
-        )
-        send_urgent_email(
-            get_disabled_site_email_markup(disabled_site_reminders),
-            len(disabled_site_reminders),
-            format_duration_minutes(longest_disabled_minutes),
-            oldest_disabled_site["first_seen_disabled"],
-            PARSER.get("DEFAULT", "ALERTS_EMAIL"),
-            subject="MONITORING DISABLED REMINDER - PythonMonitorScript",
-            excluded_attachment_nonces=suppressed_nonces,
-        )
-
-    # A heartbeat overlap can reach this phase while another run is checking
-    # certificates. Keep the daily gate and its update in the same pass.
-    certificate_alerts = []
-    with tracking_lock("certificate.lock", wait=False) as certificate_acquired:
-        if certificate_acquired:
-            with tracking_lock():
-                tracking_info = load_tracking()
-            today = utc_today_str()
-            if FORCE_CERTIFICATE_CHECK or should_run_certificate_check(tracking_info, today):
-                if FORCE_CERTIFICATE_CHECK:
-                    LOGGER.info("Forcing certificate checks despite daily gate")
-                # Certificate checks are lower frequency than heartbeat checks. The
-                # tracking file prevents running them more than once per UTC day.
-                certificate_alerts = do_certificate_checks(websites)
-                with tracking_lock():
-                    update_certificate_tracking(today, alerted=bool(certificate_alerts))
-            else:
-                print(f"⏳ Skipping certificate checks — already checked on {today}")
-        elif FORCE_CERTIFICATE_CHECK:
-            LOGGER.error("A certificate check is already running.")
-
-    if certificate_alerts:
-        print(
-            f"📧 Sending certificate alert email for {len(certificate_alerts)} issue(s)..."
-        )
-        send_urgent_email(
-            get_certificate_email_markup(certificate_alerts),
-            len(certificate_alerts),
-            "0m 0s",
-            now_iso(),
-            PARSER.get("DEFAULT", "ALERTS_EMAIL"),
-            subject="CERTIFICATE EXPIRY WARNING - PythonMonitorScript",
-            excluded_attachment_nonces=suppressed_nonces,
-        )
+    disabled_reminders_ok = run_disabled_site_reminders(websites, suppressed_nonces)
+    certificate_pass_ok = run_certificate_pass(websites, suppressed_nonces)
 
     # Cleanup browser session
     # Always close Chrome if it was opened for screenshots.
@@ -1937,7 +1983,8 @@ def monitor_websites(websites):
 
     return int(
         (FORCE_EMAIL and not heartbeat_acquired)
-        or (FORCE_CERTIFICATE_CHECK and not certificate_acquired)
+        or not disabled_reminders_ok
+        or not certificate_pass_ok
     )
 
 
